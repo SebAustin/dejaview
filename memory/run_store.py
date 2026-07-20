@@ -81,6 +81,22 @@ def get_run(conn: psycopg.Connection, run_id: UUID) -> AgentRun | None:
     return _row_to_run(row) if row else None
 
 
+def get_latest_run_for_incident(conn: psycopg.Connection, incident_id: UUID) -> AgentRun | None:
+    """Fetch the most recently created agent run for an incident (FR-9 detail view),
+    or None if the incident has no runs yet (read-only)."""
+    with conn.cursor(row_factory=tuple_row) as cur:
+        cur.execute(
+            f"""
+            SELECT {_SELECT_COLUMNS} FROM dejaview.agent_runs
+            WHERE incident_id = %s ORDER BY created_at DESC LIMIT 1
+            """,
+            (incident_id,),
+        )
+        row = cur.fetchone()
+    conn.commit()
+    return _row_to_run(row) if row else None
+
+
 def claim_lease(
     conn: psycopg.Connection,
     run_id: UUID,
@@ -255,6 +271,7 @@ __all__ = [
     "advance_step_cur",
     "claim_lease",
     "create_run",
+    "get_latest_run_for_incident",
     "get_run",
     "release_lease",
     "renew_lease",
