@@ -1,0 +1,64 @@
+[project]
+name = "dejaview"
+version = "0.1.0"
+description = "DejaView — incident-response agent with a CockroachDB memory layer."
+readme = { file = "REQUIREMENTS.md", content-type = "text/markdown" }
+requires-python = ">=3.13"
+license = { text = "MIT" }
+dependencies = [
+    "psycopg[binary]>=3.2.3",
+    "aws-lambda-powertools>=3.4.0",
+    "python-dotenv>=1.0.1",
+    "pydantic>=2.9.2",
+]
+
+[dependency-groups]
+dev = [
+    "ruff>=0.8.0",
+    "pytest>=8.3.3",
+    "pytest-cov>=6.0.0",
+]
+
+# This repo is a monorepo of top-level import packages (memory/, agent/, api/, chaos/) that
+# are consumed directly (Lambda zip / pytest rootpath), not published — no wheel build needed.
+[tool.uv]
+package = false
+
+[tool.ruff]
+target-version = "py313"
+line-length = 100
+extend-exclude = ["web", ".aws-sam"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "C4", "SIM", "RUF"]
+ignore = [
+    "RUF012", # mutable class attrs are fine for our typed dict-shaped constants
+]
+
+[tool.ruff.lint.isort]
+known-first-party = ["memory", "agent", "api", "chaos"]
+
+[tool.ruff.format]
+quote-style = "double"
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+pythonpath = ["."]
+testpaths = ["tests"]
+markers = [
+    "integration: requires a live CockroachDB instance (see tests/conftest.py)",
+]
+filterwarnings = ["error::DeprecationWarning"]
+
+[tool.coverage.run]
+source = ["memory"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+fail_under = 80
+exclude_lines = [
+    "pragma: no cover",
+    "if TYPE_CHECKING:",
+    "raise NotImplementedError",
+]

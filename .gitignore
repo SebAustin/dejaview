@@ -1,0 +1,53 @@
+# --- Secrets / local env ---
+.env
+.env.*
+!.env.example
+
+# --- Python ---
+__pycache__/
+*.py[cod]
+*$py.class
+.Python
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+.coverage.*
+coverage.xml
+htmlcov/
+*.egg-info/
+dist/
+build/
+.cache/
+
+# --- uv ---
+# uv.lock IS committed for reproducibility; only ignore local uv state.
+.uv/
+
+# --- Node / web ---
+web/node_modules/
+web/dist/
+node_modules/
+*.tsbuildinfo
+.pnpm-store/
+
+# --- AWS SAM ---
+.aws-sam/
+samconfig.toml.bak
+
+# --- CockroachDB local test data ---
+tests/**/crdb-store/
+*.cockroach-tmp/
+cockroach-data/
+
+# --- Editors / OS ---
+.DS_Store
+.idea/
+.vscode/
+*.swp
+
+# --- Claude Code / local agent tooling state (not project source) ---
+.claude/
+.remember/

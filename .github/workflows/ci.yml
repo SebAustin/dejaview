@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  UV_VERSION: "0.11.18"
+  COCKROACH_VERSION: "v26.2.3"
+
+jobs:
+  lint:
+    name: lint (ruff)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: ${{ env.UV_VERSION }}
+      - run: uv sync --all-groups
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+
+  unit:
+    name: unit tests (fast feedback)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: ${{ env.UV_VERSION }}
+      - run: uv sync --all-groups
+      - run: uv run pytest -m "not integration" -q
+
+  integration:
+    name: integration tests + coverage gate (local CockroachDB)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: ${{ env.UV_VERSION }}
+      - name: Install cockroach binary
+        run: |
+          curl -sSL "https://binaries.cockroachdb.com/cockroach-${COCKROACH_VERSION}.linux-amd64.tgz" \
+            | tar -xz
+          sudo mv "cockroach-${COCKROACH_VERSION}.linux-amd64/cockroach" /usr/local/bin/cockroach
+          cockroach version
+      - run: uv sync --all-groups
+      # NFR-6/SC-5 coverage gate (>=80% on memory/) is measured over the FULL suite (unit +
+      # integration together, i.e. no `-m` filter): store-module SQL paths are exercised by
+      # real-DB integration tests rather than re-mocked at the unit layer (PLAN.md §8), so a
+      # unit-only coverage run would under-report. `pyproject.toml` sets `fail_under = 80`.
+      - run: uv run pytest --cov --cov-report=term-missing
+
+  # web job (pnpm build/test) is added once web/ (M4) exists — not yet in this milestone.
