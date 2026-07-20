@@ -61,6 +61,44 @@ def _row_to_event(row: tuple[Any, ...]) -> IncidentEvent:
     )
 
 
+def _validate_event_inputs(event_type: str, run_id: UUID | None, step_index: int | None) -> None:
+    if event_type not in VALID_EVENT_TYPES:
+        raise ValidationError(
+            f"event_type must be one of {sorted(VALID_EVENT_TYPES)}, got {event_type!r}"
+        )
+    if (run_id is None) != (step_index is None):
+        raise ValidationError("run_id and step_index must both be set or both be None")
+
+
+def append_event_cur(
+    cur: psycopg.Cursor,
+    *,
+    incident_id: UUID,
+    event_type: str,
+    payload: dict[str, Any] | None = None,
+    run_id: UUID | None = None,
+    step_index: int | None = None,
+) -> IncidentEvent | None:
+    """Cursor-level insert, no commit — composable inside a caller-managed transaction.
+
+    Used directly by `agent/persist.py::persist_step` so an event write commits atomically
+    together with its `agent_run_steps` checkpoint and any incident state change (PLAN.md
+    §4.1). Standalone callers should use `append_event` instead, which validates input and
+    owns its own transaction via `run_in_txn`.
+    """
+    _validate_event_inputs(event_type, run_id, step_index)
+    params = {
+        "incident_id": incident_id,
+        "run_id": run_id,
+        "step_index": step_index,
+        "event_type": event_type,
+        "payload": Jsonb(payload or {}),
+    }
+    cur.execute(_INSERT_SQL, params)
+    row = cur.fetchone()
+    return _row_to_event(row) if row else None
+
+
 def append_event(
     conn: psycopg.Connection,
     *,
@@ -71,7 +109,7 @@ def append_event(
     step_index: int | None = None,
     max_retries: int | None = None,
 ) -> IncidentEvent | None:
-    """Append one event to an incident's timeline (FR-5).
+    """Append one event to an incident's timeline (FR-5), in its own transaction.
 
     Args:
         conn: An open psycopg connection.
@@ -89,25 +127,17 @@ def append_event(
     Raises:
         ValidationError: `event_type` is unknown, or `run_id`/`step_index` are inconsistent.
     """
-    if event_type not in VALID_EVENT_TYPES:
-        raise ValidationError(
-            f"event_type must be one of {sorted(VALID_EVENT_TYPES)}, got {event_type!r}"
-        )
-    if (run_id is None) != (step_index is None):
-        raise ValidationError("run_id and step_index must both be set or both be None")
-
-    params = {
-        "incident_id": incident_id,
-        "run_id": run_id,
-        "step_index": step_index,
-        "event_type": event_type,
-        "payload": Jsonb(payload or {}),
-    }
+    _validate_event_inputs(event_type, run_id, step_index)
 
     def _txn(cur: psycopg.Cursor) -> IncidentEvent | None:
-        cur.execute(_INSERT_SQL, params)
-        row = cur.fetchone()
-        return _row_to_event(row) if row else None
+        return append_event_cur(
+            cur,
+            incident_id=incident_id,
+            event_type=event_type,
+            payload=payload,
+            run_id=run_id,
+            step_index=step_index,
+        )
 
     kwargs = {} if max_retries is None else {"max_retries": max_retries}
     event = run_in_txn(conn, _txn, **kwargs)
@@ -145,4 +175,10 @@ def list_events(conn: psycopg.Connection, incident_id: UUID) -> Sequence[Inciden
     return [_row_to_event(row) for row in rows]
 
 
-__all__ = ["VALID_EVENT_TYPES", "ValidationError", "append_event", "list_events"]
+__all__ = [
+    "VALID_EVENT_TYPES",
+    "ValidationError",
+    "append_event",
+    "append_event_cur",
+    "list_events",
+]

@@ -177,30 +177,10 @@ def update_incident_state(
         UnknownStateError / InvalidTransitionError: see `memory.state_transitions`.
     """
 
-    def _txn(cur: psycopg.Cursor) -> tuple[Incident, bool]:
-        cur.execute(
-            f"SELECT {_SELECT_COLUMNS} FROM dejaview.incidents WHERE id = %s FOR UPDATE",
-            (incident_id,),
-        )
-        row = cur.fetchone()
-        if row is None:
-            raise ValidationError(f"incident {incident_id} does not exist")
-        current = _row_to_incident(row)
-        validate_transition(current.state, target_state)
-        if is_noop_transition(current.state, target_state):
-            return current, False
-        cur.execute(
-            f"""
-            UPDATE dejaview.incidents SET state = %s, updated_at = now()
-            WHERE id = %s
-            RETURNING {_SELECT_COLUMNS}
-            """,
-            (target_state, incident_id),
-        )
-        return _row_to_incident(cur.fetchone()), True
-
     kwargs = {} if max_retries is None else {"max_retries": max_retries}
-    incident, changed = run_in_txn(conn, _txn, **kwargs)
+    incident, changed = run_in_txn(
+        conn, lambda cur: update_incident_state_cur(cur, incident_id, target_state), **kwargs
+    )
     if changed:
         logger.info(
             "incident_state_changed",
@@ -210,6 +190,42 @@ def update_incident_state(
     return incident, changed
 
 
+def update_incident_state_cur(
+    cur: psycopg.Cursor, incident_id: UUID, target_state: str
+) -> tuple[Incident, bool]:
+    """Cursor-level transition, no commit — composable inside a caller-managed transaction.
+
+    Used directly by `agent/persist.py::persist_step` so a `mark_state` write commits
+    atomically together with its `agent_run_steps` checkpoint and any event write (PLAN.md
+    §4.1). Standalone callers should use `update_incident_state` instead, which owns its own
+    transaction via `run_in_txn`.
+
+    Raises:
+        ValidationError: `incident_id` doesn't exist.
+        UnknownStateError / InvalidTransitionError: see `memory.state_transitions`.
+    """
+    cur.execute(
+        f"SELECT {_SELECT_COLUMNS} FROM dejaview.incidents WHERE id = %s FOR UPDATE",
+        (incident_id,),
+    )
+    row = cur.fetchone()
+    if row is None:
+        raise ValidationError(f"incident {incident_id} does not exist")
+    current = _row_to_incident(row)
+    validate_transition(current.state, target_state)
+    if is_noop_transition(current.state, target_state):
+        return current, False
+    cur.execute(
+        f"""
+        UPDATE dejaview.incidents SET state = %s, updated_at = now()
+        WHERE id = %s
+        RETURNING {_SELECT_COLUMNS}
+        """,
+        (target_state, incident_id),
+    )
+    return _row_to_incident(cur.fetchone()), True
+
+
 __all__ = [
     "ALL_STATES",
     "ValidationError",
@@ -217,4 +233,5 @@ __all__ = [
     "get_incident",
     "list_incidents",
     "update_incident_state",
+    "update_incident_state_cur",
 ]

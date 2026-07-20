@@ -89,8 +89,9 @@ class AgentRunStep:
     model_input: dict[str, Any]
     model_output: dict[str, Any]
     tool_name: str | None
-    tool_input: dict[str, Any] | None
-    tool_result: dict[str, Any] | None
+    # A dict for a single tool call, or a list when a turn made multiple tool calls at once.
+    tool_input: dict[str, Any] | list[Any] | None
+    tool_result: dict[str, Any] | list[Any] | None
     created_at: datetime
 
 

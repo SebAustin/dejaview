@@ -177,6 +177,48 @@ def release_lease(
     return run_in_txn(conn, _txn, **kwargs)
 
 
+def advance_step_cur(
+    cur: psycopg.Cursor,
+    run_id: UUID,
+    *,
+    step_index: int,
+    status: str | None = None,
+) -> AgentRun:
+    """Cursor-level `step_index`/`status` bump, no commit — composable inside a
+    caller-managed transaction. Used directly by `agent/persist.py::persist_step` so the
+    run's progress commits atomically together with its checkpoint and event writes
+    (PLAN.md §4.1). Standalone callers should use `advance_step` instead.
+
+    Raises:
+        ValidationError: `status` is not None and not one of `VALID_STATUSES`, or the run
+            doesn't exist.
+    """
+    if status is not None and status not in VALID_STATUSES:
+        raise ValidationError(f"status must be one of {sorted(VALID_STATUSES)}, got {status!r}")
+    if status is None:
+        cur.execute(
+            f"""
+            UPDATE dejaview.agent_runs SET step_index = %s, updated_at = now()
+            WHERE id = %s
+            RETURNING {_SELECT_COLUMNS}
+            """,
+            (step_index, run_id),
+        )
+    else:
+        cur.execute(
+            f"""
+            UPDATE dejaview.agent_runs SET step_index = %s, status = %s, updated_at = now()
+            WHERE id = %s
+            RETURNING {_SELECT_COLUMNS}
+            """,
+            (step_index, status, run_id),
+        )
+    row = cur.fetchone()
+    if row is None:
+        raise ValidationError(f"agent run {run_id} does not exist")
+    return _row_to_run(row)
+
+
 def advance_step(
     conn: psycopg.Connection,
     run_id: UUID,
@@ -185,41 +227,24 @@ def advance_step(
     status: str | None = None,
     max_retries: int | None = None,
 ) -> AgentRun:
-    """Bump `agent_runs.step_index` (and optionally `status`) after a step commits.
+    """Bump `agent_runs.step_index` (and optionally `status`) after a step commits, in its
+    own transaction.
 
     Raises:
         ValidationError: `status` is not None and not one of `VALID_STATUSES`, or the run
             doesn't exist.
     """
+    # Fail fast, before touching the connection (NFR-3) — advance_step_cur re-checks this
+    # too since it's also called directly by agent/persist.py without this pre-check.
     if status is not None and status not in VALID_STATUSES:
         raise ValidationError(f"status must be one of {sorted(VALID_STATUSES)}, got {status!r}")
 
-    def _txn(cur: psycopg.Cursor) -> AgentRun:
-        if status is None:
-            cur.execute(
-                f"""
-                UPDATE dejaview.agent_runs SET step_index = %s, updated_at = now()
-                WHERE id = %s
-                RETURNING {_SELECT_COLUMNS}
-                """,
-                (step_index, run_id),
-            )
-        else:
-            cur.execute(
-                f"""
-                UPDATE dejaview.agent_runs SET step_index = %s, status = %s, updated_at = now()
-                WHERE id = %s
-                RETURNING {_SELECT_COLUMNS}
-                """,
-                (step_index, status, run_id),
-            )
-        row = cur.fetchone()
-        if row is None:
-            raise ValidationError(f"agent run {run_id} does not exist")
-        return _row_to_run(row)
-
     kwargs = {} if max_retries is None else {"max_retries": max_retries}
-    return run_in_txn(conn, _txn, **kwargs)
+    return run_in_txn(
+        conn,
+        lambda cur: advance_step_cur(cur, run_id, step_index=step_index, status=status),
+        **kwargs,
+    )
 
 
 __all__ = [
@@ -227,6 +252,7 @@ __all__ = [
     "VALID_STATUSES",
     "ValidationError",
     "advance_step",
+    "advance_step_cur",
     "claim_lease",
     "create_run",
     "get_run",
