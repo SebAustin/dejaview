@@ -1,4 +1,4 @@
-.PHONY: sync lint format format-check test-unit test-integration test ci migrate smoke-bedrock api-local
+.PHONY: sync lint format format-check test-unit test-integration test ci migrate smoke-bedrock api-local seed demo-local
 
 # One-time / per-dependency-change environment sync.
 sync:
@@ -40,11 +40,22 @@ migrate:
 # Live Bedrock smoke test — NOT part of `ci`/the test gate. Needs real AWS credentials;
 # costs a few cents. Degrades gracefully if Anthropic access is still pending (PLAN.md R3b).
 smoke-bedrock:
-	uv run python scripts/smoke_bedrock.py
+	uv run python -m scripts.smoke_bedrock
 
 # Local dev API server (no Lambda). DATABASE_URL/API_KEY must be set (see .env.example).
 api-local:
 	uv run python -m api.local_server
+
+# Seed a believable historical incident corpus (FR-11). DATABASE_URL must be set/migrated.
+seed:
+	uv run python -m chaos.seed
+
+# The full local SC-1 demo (M5): boots the local API server, seeds the corpus, fires the
+# "resolve A -> similar B -> cites A" scenario, and leaves the server running. Mock-free of
+# AWS cost by default (agent.fake_client); set AWS_LIVE=1 to swap in real Bedrock/Titan.
+# DATABASE_URL/API_KEY must be set and the schema already migrated (`make migrate`).
+demo-local:
+	uv run python -m scripts.demo_local
 
 # The mandatory pre-done gate: lint + format check + full coverage-gated test suite.
 ci: lint format-check coverage

@@ -24,7 +24,9 @@ DEFAULT_PORT = int(os.environ.get("API_LOCAL_PORT", "8080"))
 DEFAULT_HOST = os.environ.get("API_LOCAL_HOST", "127.0.0.1")
 
 
-def _llm_client_factory() -> Any:
+def default_llm_client_factory() -> Any:
+    """The default `llm_client_factory`: real Bedrock. `scripts/demo_local.py` passes a
+    fake/autopilot factory instead so the local demo never needs AWS credentials."""
     from agent.bedrock_client import BedrockLLMClient
 
     return BedrockLLMClient()
@@ -35,6 +37,7 @@ class _Handler(BaseHTTPRequestHandler):
 
     dsn: str = ""
     agent_invoker: ThreadAgentInvoker | None = None
+    llm_client_factory: Any = staticmethod(default_llm_client_factory)
 
     def _handle(self, method: str) -> None:
         length = int(self.headers.get("content-length") or 0)
@@ -52,7 +55,10 @@ class _Handler(BaseHTTPRequestHandler):
         try:
             assert self.agent_invoker is not None  # set by run_server before serving
             response = route(
-                event, conn=conn, agent_invoker=self.agent_invoker, llm_client=_llm_client_factory()
+                event,
+                conn=conn,
+                agent_invoker=self.agent_invoker,
+                llm_client=self.llm_client_factory(),
             )
         finally:
             conn.close()
@@ -75,10 +81,27 @@ class _Handler(BaseHTTPRequestHandler):
         logger.info("http_request", detail=log_format % args)
 
 
-def run_server(*, dsn: str, host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> None:
-    """Start the blocking local dev server. Ctrl+C to stop."""
+def run_server(
+    *,
+    dsn: str,
+    host: str = DEFAULT_HOST,
+    port: int = DEFAULT_PORT,
+    llm_client_factory: Any = default_llm_client_factory,
+) -> None:
+    """Start the blocking local dev server. Ctrl+C to stop.
+
+    Args:
+        dsn: CockroachDB connection string.
+        host: Bind host (default `127.0.0.1` — never `0.0.0.0` by default).
+        port: Bind port.
+        llm_client_factory: Zero-arg callable returning an `agent.llm_client.LLMClient`,
+            used for both the read-path embedding call (resolve) and the background
+            `ThreadAgentInvoker`'s agent-loop calls. Defaults to real Bedrock;
+            `scripts/demo_local.py` passes a fake/autopilot factory instead.
+    """
     _Handler.dsn = dsn
-    _Handler.agent_invoker = ThreadAgentInvoker(dsn=dsn, llm_client_factory=_llm_client_factory)
+    _Handler.llm_client_factory = staticmethod(llm_client_factory)
+    _Handler.agent_invoker = ThreadAgentInvoker(dsn=dsn, llm_client_factory=llm_client_factory)
     server = ThreadingHTTPServer((host, port), _Handler)
     logger.info("api_local_server_starting", host=host, port=port)
     server.serve_forever()

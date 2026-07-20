@@ -12,9 +12,9 @@ that specific `AccessDeniedException` from any other failure and degrades gracef
 Titan can PASS while Claude reports the known pending-access state, and the script still
 exits 0 in that specific case (it's an expected, documented condition, not a bug).
 
-Run: `uv run python scripts/smoke_bedrock.py` (needs real AWS credentials with
-`bedrock:InvokeModel` in `AWS_REGION`; costs a few cents at most — one embed + one short
-Converse call with a small `maxTokens` cap).
+Run: `make smoke-bedrock` (wraps `uv run python -m scripts.smoke_bedrock`) — needs real AWS
+credentials with `bedrock:InvokeModel` in `AWS_REGION`; costs a few cents at most (one embed
++ one short Converse call with a small `maxTokens` cap).
 """
 
 from __future__ import annotations
@@ -49,8 +49,17 @@ def _smoke_test_titan_embed(client: BedrockLLMClient) -> bool:
 
 
 def _is_anthropic_access_denied(exc: Exception) -> bool:
+    """True for the specific PLAN.md R3b pending-access condition.
+
+    Matched on message content (`"use case details"`) rather than only the boto3 error
+    code, since AWS has been observed returning this exact condition under more than one
+    error code (`ResourceNotFoundException` was observed live; `AccessDeniedException` /
+    `ValidationException` are also plausible depending on account state) — the message is
+    the stable signal.
+    """
     error_code = getattr(exc, "response", {}).get("Error", {}).get("Code", "")
-    return error_code in {"AccessDeniedException", "ValidationException"}
+    known_codes = {"AccessDeniedException", "ValidationException", "ResourceNotFoundException"}
+    return error_code in known_codes and "use case details" in str(exc).lower()
 
 
 def _smoke_test_claude_converse(client: BedrockLLMClient) -> bool:

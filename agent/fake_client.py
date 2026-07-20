@@ -155,9 +155,137 @@ class FakeLLMClient:
             return self.script[index]
 
 
+_DESCRIPTION_RE = re.compile(r"^\s*description:\s*(.+)$", re.MULTILINE)
+_DEFAULT_SIMILARITY_THRESHOLD = 0.75
+
+
+def _description_from_system_prompt(system: str) -> str:
+    """Pull the incident description back out of `agent.prompts.build_system_prompt`'s
+    rendered text — the only place the actual symptom text lives (tool inputs don't carry
+    it; see `agent/prompts.py`'s template). Falls back to the whole prompt if the expected
+    line isn't found, so `RuleBasedLLMClient` degrades rather than crashing on a
+    differently-worded prompt.
+    """
+    match = _DESCRIPTION_RE.search(system)
+    return match.group(1).strip() if match else system
+
+
+def _tool_names_called(messages: list[dict[str, Any]]) -> set[str]:
+    """Every tool name the model has already called, per the assistant turns in `messages`."""
+    return {
+        block["toolUse"]["name"]
+        for message in messages
+        if message.get("role") == "assistant"
+        for block in message.get("content", [])
+        if "toolUse" in block
+    }
+
+
+def _tool_results_by_name(messages: list[dict[str, Any]]) -> dict[str, Any]:
+    """Map tool name -> its most recent `toolResult` JSON payload in `messages`, by
+    correlating `toolUseId`s (Converse `toolResult` blocks don't carry the tool name).
+    """
+    id_to_name: dict[str, str] = {
+        block["toolUse"]["toolUseId"]: block["toolUse"]["name"]
+        for message in messages
+        if message.get("role") == "assistant"
+        for block in message.get("content", [])
+        if "toolUse" in block
+    }
+    results: dict[str, Any] = {}
+    for message in messages:
+        if message.get("role") != "user":
+            continue
+        for block in message.get("content", []):
+            tool_result = block.get("toolResult")
+            if not tool_result:
+                continue
+            name = id_to_name.get(tool_result["toolUseId"])
+            content = tool_result.get("content") or []
+            if name and content and "json" in content[0]:
+                results[name] = content[0]["json"]
+    return results
+
+
+class RuleBasedLLMClient:
+    """A small deterministic "autopilot" `LLMClient` — NOT a fixed script (see
+    `FakeLLMClient` for that): a decision procedure that can sensibly triage ANY incident,
+    not just one pre-scripted run. Used by `make demo-local`'s live local server so it keeps
+    working if more incidents are fired interactively during a demo session, without live
+    Bedrock cost or credentials.
+
+    Reads its own prior turns back out of `messages` (the loop's checkpoint-rebuilt history
+    — no external state) to decide what to do next: search memory for the incident's own
+    description, cite the top match if it clears `similarity_threshold` (diagnosis +
+    remediation grounded in the recalled resolution), otherwise honestly say "first time
+    we've seen this", then hand off to a human.
+    """
+
+    def __init__(
+        self, *, similarity_threshold: float = _DEFAULT_SIMILARITY_THRESHOLD, top_k: int = 5
+    ) -> None:
+        self._similarity_threshold = similarity_threshold
+        self._top_k = top_k
+
+    def embed(self, text: str) -> list[float]:
+        return fake_embed(text)
+
+    def converse(
+        self,
+        *,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]],
+        system: str,
+        max_tokens: int,
+        temperature: float,
+    ) -> ConverseResult:
+        called = _tool_names_called(messages)
+
+        if "search_memory" not in called:
+            query_text = _description_from_system_prompt(system)
+            search_input = {"query_text": query_text, "top_k": self._top_k}
+            return tool_use_turn([("search_memory", search_input)])
+
+        results = _tool_results_by_name(messages)
+        matches = (results.get("search_memory") or {}).get("matches", [])
+        top = matches[0] if matches else None
+        above_threshold = bool(top) and top["similarity"] >= self._similarity_threshold
+
+        if "propose_diagnosis" not in called:
+            if above_threshold:
+                text = (
+                    f"Matches a prior incident (similarity {top['similarity']:.2f}): "
+                    f"{top['content'][:200]}"
+                )
+                cited, confidence = [top["id"]], round(min(top["similarity"], 1.0), 2)
+            else:
+                text = "No precedent above threshold — first time we've seen this exact issue."
+                cited, confidence = [], 0.3
+            diagnosis_input = {"text": text, "cited_memory_ids": cited, "confidence": confidence}
+            return tool_use_turn([("propose_diagnosis", diagnosis_input)])
+
+        if above_threshold and "propose_remediation" not in called:
+            text = f"Apply the same fix as before: {top['content']}"
+            return tool_use_turn(
+                [("propose_remediation", {"text": text, "cited_memory_ids": [top["id"]]})]
+            )
+
+        if "mark_state" not in called:
+            reason = (
+                "precedent found above threshold, ready for human confirm"
+                if above_threshold
+                else "no precedent found — needs human investigation from scratch"
+            )
+            mark_state_input = {"new_state": "awaiting_human", "reason": reason}
+            return tool_use_turn([("mark_state", mark_state_input)])
+
+        return end_turn("Triage complete.")
+
+
 __all__ = [
     "EMBEDDING_DIM",
     "FakeLLMClient",
+    "RuleBasedLLMClient",
     "ScriptExhaustedError",
     "SimulatedCrashError",
     "end_turn",
