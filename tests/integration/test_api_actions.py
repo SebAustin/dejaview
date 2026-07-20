@@ -1,0 +1,234 @@
+"""Integration tests for the human-action endpoints: resolve (FR-12/FR-6), acknowledge, and
+apply-fix (dashboard ActionBar contract, coordinator reconciliation).
+"""
+
+from __future__ import annotations
+
+import json
+
+import psycopg
+import pytest
+
+from agent.fake_client import FakeLLMClient
+from api.router import route
+from memory import event_store, incident_store, vector_store
+
+pytestmark = pytest.mark.integration
+
+_API_KEY = "test-demo-key"
+
+
+@pytest.fixture(autouse=True)
+def _configure_api_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    import api.auth as auth_module
+
+    monkeypatch.setattr(auth_module.config, "API_KEY", _API_KEY)
+
+
+def _post(path: str, body: dict | None, *, api_key: str | None = _API_KEY) -> dict:
+    headers = {"x-api-key": api_key} if api_key else {}
+    return {
+        "requestContext": {"http": {"method": "POST"}},
+        "rawPath": path,
+        "headers": headers,
+        "body": json.dumps(body) if body is not None else None,
+    }
+
+
+def _open_incident(conn: psycopg.Connection) -> incident_store.Incident:
+    return incident_store.create_incident(
+        conn, service="api", severity="sev2", title="t", description="d"
+    )
+
+
+def _diagnosing_incident_with_remediation(
+    conn: psycopg.Connection,
+) -> incident_store.Incident:
+    incident = _open_incident(conn)
+    incident_store.update_incident_state(conn, incident.id, "diagnosing")
+    event_store.append_event(
+        conn,
+        incident_id=incident.id,
+        event_type="agent_message",
+        payload={
+            "kind": "diagnosis",
+            "text": "pool exhaustion",
+            "cited_memory_ids": [],
+            "confidence": 0.6,
+        },
+        run_id=None,
+        step_index=None,
+    )
+    return incident
+
+
+def test_resolve_requires_auth(db_conn: psycopg.Connection) -> None:
+    incident = _open_incident(db_conn)
+    response = route(
+        _post(f"/incidents/{incident.id}/resolve", {"resolution_text": "x"}, api_key=None),
+        conn=db_conn,
+        agent_invoker=None,
+        llm_client=FakeLLMClient(),
+    )
+    assert response["statusCode"] == 401
+
+
+def test_resolve_returns_404_for_unknown_incident(db_conn: psycopg.Connection) -> None:
+    response = route(
+        _post(
+            "/incidents/00000000-0000-0000-0000-000000000000/resolve",
+            {"resolution_text": "x"},
+        ),
+        conn=db_conn,
+        agent_invoker=None,
+        llm_client=FakeLLMClient(),
+    )
+    assert response["statusCode"] == 404
+
+
+def test_resolve_rejects_malformed_body_with_422(db_conn: psycopg.Connection) -> None:
+    incident = _open_incident(db_conn)
+    response = route(
+        _post(f"/incidents/{incident.id}/resolve", {"resolution_text": ""}),
+        conn=db_conn,
+        agent_invoker=None,
+        llm_client=FakeLLMClient(),
+    )
+    assert response["statusCode"] == 422
+
+
+def test_resolve_from_open_state_is_rejected_with_409(db_conn: psycopg.Connection) -> None:
+    incident = _open_incident(db_conn)  # still "open" — resolve requires awaiting_human/mitigated
+    response = route(
+        _post(f"/incidents/{incident.id}/resolve", {"resolution_text": "fixed it"}),
+        conn=db_conn,
+        agent_invoker=None,
+        llm_client=FakeLLMClient(),
+    )
+    assert response["statusCode"] == 409
+
+
+def test_resolve_from_awaiting_human_creates_resolution_and_recallable_memory(
+    db_conn: psycopg.Connection,
+) -> None:
+    incident = _open_incident(db_conn)
+    incident_store.update_incident_state(db_conn, incident.id, "diagnosing")
+    incident_store.update_incident_state(db_conn, incident.id, "awaiting_human")
+    resolution_text = "bumped max_connections and added a circuit breaker"
+
+    response = route(
+        _post(f"/incidents/{incident.id}/resolve", {"resolution_text": resolution_text}),
+        conn=db_conn,
+        agent_invoker=None,
+        llm_client=FakeLLMClient(),
+    )
+
+    assert response["statusCode"] == 200
+    body = json.loads(response["body"])
+    assert body["incident"]["state"] == "resolved"
+    assert body["memory_linked"] is True
+    assert body["memory_id"] is not None
+
+    # FR-6: immediately eligible for recall.
+    matches = vector_store.recall(
+        db_conn, query_embedding=FakeLLMClient().embed(resolution_text), top_k=1
+    )
+    assert str(matches[0].id) == body["memory_id"]
+
+
+def test_acknowledge_requires_auth(db_conn: psycopg.Connection) -> None:
+    incident = _open_incident(db_conn)
+    response = route(
+        _post(f"/incidents/{incident.id}/acknowledge", {"note": "on it"}, api_key=None),
+        conn=db_conn,
+        agent_invoker=None,
+        llm_client=None,
+    )
+    assert response["statusCode"] == 401
+
+
+def test_acknowledge_appends_event_without_changing_state(db_conn: psycopg.Connection) -> None:
+    incident = _open_incident(db_conn)
+    response = route(
+        _post(f"/incidents/{incident.id}/acknowledge", {"note": "looking into it"}),
+        conn=db_conn,
+        agent_invoker=None,
+        llm_client=None,
+    )
+    assert response["statusCode"] == 200
+    body = json.loads(response["body"])
+    assert body["incident"]["state"] == "open"  # unchanged
+    assert body["event"]["payload"]["action"] == "acknowledge"
+
+    events = event_store.list_events(db_conn, incident.id)
+    assert len(events) == 1
+
+
+def test_acknowledge_with_no_body_still_succeeds(db_conn: psycopg.Connection) -> None:
+    incident = _open_incident(db_conn)
+    event = _post(f"/incidents/{incident.id}/acknowledge", body=None)
+    response = route(event, conn=db_conn, agent_invoker=None, llm_client=None)
+    assert response["statusCode"] == 200
+
+
+def test_apply_fix_requires_auth(db_conn: psycopg.Connection) -> None:
+    incident = _open_incident(db_conn)
+    response = route(
+        _post(f"/incidents/{incident.id}/apply-fix", None, api_key=None),
+        conn=db_conn,
+        agent_invoker=None,
+        llm_client=None,
+    )
+    assert response["statusCode"] == 401
+
+
+def test_apply_fix_without_a_proposed_remediation_returns_409(
+    db_conn: psycopg.Connection,
+) -> None:
+    incident = _open_incident(db_conn)
+    response = route(
+        _post(f"/incidents/{incident.id}/apply-fix", None),
+        conn=db_conn,
+        agent_invoker=None,
+        llm_client=None,
+    )
+    assert response["statusCode"] == 409
+
+
+def test_apply_fix_with_a_remediation_transitions_to_mitigated(
+    db_conn: psycopg.Connection,
+) -> None:
+    incident = _diagnosing_incident_with_remediation(db_conn)
+    event_store.append_event(
+        db_conn,
+        incident_id=incident.id,
+        event_type="agent_message",
+        payload={"kind": "remediation", "text": "raise max_connections", "cited_memory_ids": []},
+    )
+
+    response = route(
+        _post(f"/incidents/{incident.id}/apply-fix", None),
+        conn=db_conn,
+        agent_invoker=None,
+        llm_client=None,
+    )
+
+    assert response["statusCode"] == 200
+    body = json.loads(response["body"])
+    assert body["incident"]["state"] == "mitigated"
+    assert body["diagnosis"]["remediation_text"] == "raise max_connections"
+
+    events = event_store.list_events(db_conn, incident.id)
+    apply_events = [e for e in events if e.payload.get("action") == "apply_fix"]
+    assert len(apply_events) == 1
+    assert apply_events[0].payload["remediation_text"] == "raise max_connections"
+
+
+def test_apply_fix_returns_404_for_unknown_incident(db_conn: psycopg.Connection) -> None:
+    response = route(
+        _post("/incidents/00000000-0000-0000-0000-000000000000/apply-fix", None),
+        conn=db_conn,
+        agent_invoker=None,
+        llm_client=None,
+    )
+    assert response["statusCode"] == 404
