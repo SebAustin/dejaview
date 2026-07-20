@@ -1,0 +1,50 @@
+/* Shared "agent is working" pulse — reused by StateBadge's diagnosing variant, DiagnosisCard's
+   loading label, and the standalone AgentThinkingIndicator (UX-SPEC §6.3, §6.7). Runs at 1.2s
+   (≤1.5Hz, seizure-safe per §5.6), paused via `body.tab-hidden` (Page Visibility API). */
+.thinking-dots {
+  display: inline-flex;
+  gap: 3px;
+}
+
+.thinking-dots__dot {
+  width: 4px;
+  height: 4px;
+  border-radius: var(--radius-full);
+  background: currentColor;
+  animation: thinking-dots-pulse 1.2s ease-in-out infinite;
+}
+
+.thinking-dots__dot:nth-child(2) {
+  animation-delay: 150ms;
+}
+
+.thinking-dots__dot:nth-child(3) {
+  animation-delay: 300ms;
+}
+
+body.tab-hidden .thinking-dots__dot {
+  animation-play-state: paused;
+}
+
+@keyframes thinking-dots-pulse {
+  0%,
+  100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.3;
+  }
+}
+
+.thinking-dots__static {
+  display: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .thinking-dots {
+    display: none;
+  }
+  .thinking-dots__static {
+    display: inline;
+  }
+}

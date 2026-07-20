@@ -1,0 +1,64 @@
+.confidence-meter {
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+  width: 100%;
+}
+
+.confidence-meter__row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-2);
+}
+
+.confidence-meter__value {
+  font-family: var(--font-mono);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+
+.confidence-meter--sm .confidence-meter__value {
+  font-size: var(--text-md);
+}
+
+.confidence-meter--md .confidence-meter__value {
+  font-size: var(--text-xl);
+}
+
+.confidence-meter--lg .confidence-meter__value {
+  font-size: var(--text-3xl);
+  /* Fixed width reserved up front so the count-up causes zero layout shift (UX-SPEC §3). */
+  min-width: 4.5ch;
+  display: inline-block;
+  text-align: right;
+}
+
+.confidence-meter__label {
+  font-size: var(--text-xs);
+  color: var(--color-text-tertiary);
+}
+
+.confidence-meter__track {
+  height: 6px;
+  border-radius: var(--radius-full);
+  background: var(--color-bg-surface-3);
+  overflow: hidden;
+}
+
+.confidence-meter__fill {
+  height: 100%;
+  border-radius: var(--radius-full);
+  background: var(--color-memory-500);
+  transition: width var(--duration-slow) var(--ease-out-expo);
+}
+
+.confidence-meter--possible .confidence-meter__fill {
+  background: var(--color-memory-400);
+  opacity: 0.85;
+}
+
+.confidence-meter--weak .confidence-meter__fill {
+  background: var(--color-memory-400);
+  opacity: 0.5;
+}

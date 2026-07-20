@@ -1,0 +1,184 @@
+/**
+ * DejaView API types.
+ *
+ * PLAN.md (§2.1, §3) fixes the endpoint *list* (`POST /incidents`, `GET /incidents`,
+ * `GET /incidents/{id}`, `POST /incidents/{id}/resolve`) and the CockroachDB row shapes
+ * (`memory/schema.sql`), but does not pin an exact request/response JSON contract. Where the
+ * backend's own `api/schemas.py` / `api/ingest.py` (as of this build) give ground truth —
+ * `x-api-key` header, `POST /incidents` request/response shape, `ResolveRequest`,
+ * `AcknowledgeRequest` — these types match them exactly. Everything else (the list/detail GET
+ * response shapes, the "apply suggested fix" mutation, which the backend hadn't implemented
+ * yet at the time this was written) is inferred directly from `memory/schema.sql` field names
+ * (snake_case, 1:1 with the DB columns) plus small dashboard-ergonomic aggregations
+ * (`memory_matches`, `diagnosis`) the API layer is expected to compute server-side from
+ * `incident_events`/`agent_run_steps`. If the deployed API diverges, only this file +
+ * `lib/api/client.ts` need to change.
+ */
+
+/** `incidents.severity` check constraint. */
+export type Severity = "sev1" | "sev2" | "sev3" | "sev4";
+
+/** `incidents.state` check constraint (FR-4 state machine). */
+export type IncidentState =
+  | "open"
+  | "diagnosing"
+  | "awaiting_human"
+  | "mitigated"
+  | "resolved"
+  | "failed"
+  | "stale";
+
+/** `incident_events.event_type`. `diagnosis`/`remediation` correspond to the agent's
+ * `propose_diagnosis`/`propose_remediation` tool write-descriptors (PLAN.md §4.1). */
+export type IncidentEventType =
+  | "state_change"
+  | "tool_call"
+  | "agent_message"
+  | "human_action"
+  | "ingest"
+  | "diagnosis"
+  | "remediation";
+
+/** `agent_runs.status`. */
+export type AgentRunStatus = "running" | "awaiting_human" | "completed" | "failed";
+
+/** `memories.kind`. */
+export type MemoryKind = "episodic" | "procedural";
+
+export interface Incident {
+  id: string;
+  service: string;
+  severity: Severity;
+  title: string;
+  description: string;
+  state: IncidentState;
+  metadata: Record<string, unknown>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface IncidentEvent {
+  id: string;
+  incident_id: string;
+  run_id: string | null;
+  step_index: number | null;
+  seq: number;
+  event_type: IncidentEventType;
+  payload: Record<string, unknown>;
+  created_at: string;
+}
+
+/** A `memories` row joined with the cosine similarity computed for this incident's recall
+ * (PLAN.md §3.2: `similarity = 1 - cosine_distance`, in [0, 1]). */
+export interface MemoryMatch {
+  id: string;
+  kind: MemoryKind;
+  source_incident_id: string | null;
+  content: string;
+  metadata: {
+    service?: string;
+    severity?: Severity;
+    resolved_at?: string;
+    resolution_summary?: string;
+    [key: string]: unknown;
+  };
+  similarity: number;
+  created_at: string;
+}
+
+export interface AgentRun {
+  id: string;
+  incident_id: string;
+  status: AgentRunStatus;
+  step_index: number;
+  created_at: string;
+  updated_at: string;
+}
+
+/** Aggregated latest `propose_diagnosis`/`propose_remediation` write-descriptors for the
+ * incident's current run, computed server-side from `incident_events`. */
+export interface Diagnosis {
+  text: string;
+  remediation_text: string | null;
+  cited_memory_ids: string[];
+  confidence: number | null;
+}
+
+export interface IncidentListResponse {
+  incidents: Incident[];
+}
+
+export interface IncidentDetailResponse {
+  incident: Incident;
+  events: IncidentEvent[];
+  memory_matches: MemoryMatch[];
+  agent_run: AgentRun | null;
+  diagnosis: Diagnosis | null;
+  /** Wall-clock milliseconds the `search_memory` recall took, for the latency chip (§3, §8). */
+  recall_latency_ms: number | null;
+}
+
+export interface CreateIncidentPayload {
+  service: string;
+  severity: Severity;
+  title: string;
+  description: string;
+  metadata?: Record<string, unknown>;
+}
+
+/** Matches `api/ingest.py::handle_create_incident`'s real `201` body exactly. */
+export interface CreateIncidentResponse {
+  incident_id: string;
+  run_id: string;
+  state: IncidentState;
+}
+
+/** Matches `api/schemas.py::ResolveRequest` exactly — no `resolved_by` field; the backend
+ * always attributes a `POST /resolve` call to a human (FR-12). */
+export interface ResolveIncidentPayload {
+  resolution_text: string;
+}
+
+export interface ResolveIncidentResponse {
+  incident: Incident;
+  resolution: {
+    id: string;
+    incident_id: string;
+    resolution_text: string;
+    resolved_by: "agent" | "human";
+    memory_id: string | null;
+    created_at: string;
+  };
+}
+
+/** Thrown by the API client on non-2xx responses or network failure; the polling hook and
+ * degraded banner key off `retryable`. */
+export class ApiError extends Error {
+  readonly status: number | null;
+  readonly retryable: boolean;
+
+  constructor(message: string, status: number | null, retryable: boolean) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+    this.retryable = retryable;
+  }
+}
+
+export interface DejaViewApiClient {
+  listIncidents: () => Promise<IncidentListResponse>;
+  getIncident: (id: string) => Promise<IncidentDetailResponse>;
+  createIncident: (payload: CreateIncidentPayload) => Promise<CreateIncidentResponse>;
+  /** Matches `api/schemas.py::AcknowledgeRequest` — `note` is optional, doesn't transition
+   * state (it's a human audit-trail entry only). */
+  acknowledgeIncident: (id: string, note?: string) => Promise<IncidentDetailResponse>;
+  /** No backend route existed for this at the time of writing (only `resolve` and
+   * `acknowledge` are defined in `api/schemas.py`) — speculative `/apply-fix` endpoint name,
+   * flagged for reconciliation once the backend implements the `diagnosing -> mitigated`
+   * mutation the ActionBar's "Apply Suggested Fix" button needs (UX-SPEC §6.9). */
+  applySuggestedFix: (id: string) => Promise<IncidentDetailResponse>;
+  resolveIncident: (
+    id: string,
+    payload: ResolveIncidentPayload,
+  ) => Promise<ResolveIncidentResponse>;
+}

@@ -1,0 +1,73 @@
+.state-stepper {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  margin-block: var(--space-4);
+}
+
+.state-stepper__node {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+  color: var(--color-text-tertiary);
+}
+
+.state-stepper__dot {
+  width: 10px;
+  height: 10px;
+  border-radius: var(--radius-full);
+  background: var(--color-border-default);
+  flex-shrink: 0;
+}
+
+.state-stepper__node--done .state-stepper__dot {
+  background: var(--color-state-resolved);
+}
+
+.state-stepper__node--current .state-stepper__dot {
+  background: var(--color-state-diagnosing);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--color-state-diagnosing) 25%, transparent);
+  animation: state-stepper-pulse var(--duration-slow) var(--ease-in-out) infinite alternate;
+}
+
+body.tab-hidden .state-stepper__node--current .state-stepper__dot {
+  animation-play-state: paused;
+}
+
+@keyframes state-stepper-pulse {
+  from {
+    opacity: 0.6;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .state-stepper__node--current .state-stepper__dot {
+    animation: none;
+    opacity: 1;
+  }
+}
+
+.state-stepper__node--current {
+  color: var(--color-text-primary);
+}
+
+.state-stepper__connector {
+  width: var(--space-8);
+  height: 2px;
+  background: var(--color-border-default);
+}
+
+.state-stepper__connector--done {
+  background: var(--color-state-resolved);
+}
+
+.state-stepper__terminal {
+  color: var(--color-danger);
+  font-family: var(--font-mono);
+  font-size: var(--text-xs);
+}

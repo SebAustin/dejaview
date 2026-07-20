@@ -1,0 +1,79 @@
+import { Link } from "react-router-dom";
+import type { MemoryMatch, Severity } from "../../lib/api/types";
+import { useReducedMotion } from "../../lib/hooks/useReducedMotion";
+import { SeverityDot } from "../ui/SeverityDot";
+import { ConfidenceMeter } from "../ui/ConfidenceMeter";
+import { relativeAndAbsolute } from "../../lib/utils/time";
+
+const STAGGER_MS = 90;
+const CARD_LAND_MS = 400;
+
+export interface MemoryMatchCardProps {
+  match: MemoryMatch;
+  isTopMatch: boolean;
+  /** Position in the entrance stagger (0 = first). */
+  index: number;
+}
+
+/** UX-SPEC §6.5 — the hero component. Full choreography per §3: staggered spring entrance,
+ * count-up similarity, and (top match only) a gradient border + glow that settle in after the
+ * count-up, all `transform`/`opacity` only with a full `prefers-reduced-motion` fallback. */
+export function MemoryMatchCard({ match, isTopMatch, index }: MemoryMatchCardProps) {
+  const reducedMotion = useReducedMotion();
+  const entranceDelay = reducedMotion ? 0 : index * STAGGER_MS;
+  const countUpDelay = reducedMotion ? 0 : index * STAGGER_MS + CARD_LAND_MS;
+
+  const service = typeof match.metadata.service === "string" ? match.metadata.service : "unknown-service";
+  const severity = (match.metadata.severity as Severity | undefined) ?? "sev4";
+  const resolvedAt = typeof match.metadata.resolved_at === "string" ? match.metadata.resolved_at : match.created_at;
+  const summary =
+    typeof match.metadata.resolution_summary === "string" ? match.metadata.resolution_summary : match.content;
+  const title = typeof match.metadata.title === "string" ? match.metadata.title : match.content.slice(0, 80);
+
+  const href = match.source_incident_id ? `/incidents/${match.source_incident_id}` : undefined;
+  const className = `memory-match-card${isTopMatch ? " memory-match-card--top" : ""}`;
+  const style = { animationDelay: `${entranceDelay}ms` };
+
+  const content = (
+    <>
+      {isTopMatch && <span className="memory-match-card__eyebrow">BEST MATCH</span>}
+      <div className="memory-match-card__row">
+        <div className="memory-match-card__meta">
+          <span className="memory-match-card__service">
+            <SeverityDot severity={severity} />
+            <span data-mono>{service}</span>
+          </span>
+          <span className="memory-match-card__title">{title}</span>
+          <span className="memory-match-card__resolved-at">{relativeAndAbsolute(resolvedAt)}</span>
+        </div>
+        <div className="memory-match-card__meter">
+          <ConfidenceMeter
+            score={match.similarity}
+            size={isTopMatch ? "lg" : "md"}
+            animate={!reducedMotion}
+            animateDelayMs={countUpDelay}
+          />
+        </div>
+      </div>
+      <div className="memory-match-card__callout" style={{ animationDelay: `${countUpDelay + 700}ms` }}>
+        <span className="memory-match-card__callout-label">✓ What fixed it last time</span>
+        <p className="memory-match-card__callout-body">{summary}</p>
+        {href && <span className="memory-match-card__read-more">Read full resolution ↗</span>}
+      </div>
+    </>
+  );
+
+  if (href) {
+    return (
+      <Link to={href} className={className} style={style}>
+        {content}
+      </Link>
+    );
+  }
+
+  return (
+    <div className={className} style={style}>
+      {content}
+    </div>
+  );
+}

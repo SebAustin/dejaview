@@ -1,0 +1,48 @@
+.degraded-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
+  padding: var(--space-3) var(--space-4);
+  background: color-mix(in srgb, var(--color-warning) 12%, var(--color-bg-surface-1));
+  border-bottom: 1px solid var(--color-border-default);
+  color: var(--color-text-primary);
+  font-size: var(--text-sm);
+  animation: degraded-banner-in var(--duration-normal) var(--ease-out-expo);
+}
+
+@keyframes degraded-banner-in {
+  from {
+    opacity: 0;
+    transform: translateY(-4px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.degraded-banner__message {
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.degraded-banner__countdown {
+  font-family: var(--font-mono);
+}
+
+.degraded-banner__retry {
+  background: none;
+  border: none;
+  color: var(--color-accent-cyan-500);
+  font-weight: 600;
+  font-size: var(--text-sm);
+  cursor: pointer;
+  padding: var(--space-2);
+  min-height: var(--target-min);
+}
+
+.degraded-banner__retry:hover {
+  text-decoration: underline;
+}
