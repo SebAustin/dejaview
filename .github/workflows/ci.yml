@@ -49,10 +49,13 @@ jobs:
           sudo mv "cockroach-${COCKROACH_VERSION}.linux-amd64/cockroach" /usr/local/bin/cockroach
           cockroach version
       - run: uv sync --all-groups
-      # NFR-6/SC-5 coverage gate (>=80% on memory/) is measured over the FULL suite (unit +
-      # integration together, i.e. no `-m` filter): store-module SQL paths are exercised by
-      # real-DB integration tests rather than re-mocked at the unit layer (PLAN.md §8), so a
-      # unit-only coverage run would under-report. `pyproject.toml` sets `fail_under = 80`.
+      # NFR-6/SC-5 coverage gate (>=80% overall: memory/ + agent/ + api/) is measured over
+      # the FULL suite (unit + integration together, i.e. no `-m` filter): DB- and
+      # loop-touching code paths are exercised by real-DB integration tests rather than
+      # re-mocked at the unit layer (PLAN.md §8), so a unit-only coverage run would
+      # under-report. `pyproject.toml` sets `fail_under = 80`. Bedrock is always mocked
+      # (`agent.fake_client.FakeLLMClient`) — no live AWS credentials needed or used here.
       - run: uv run pytest --cov --cov-report=term-missing
 
   # web job (pnpm build/test) is added once web/ (M4) exists — not yet in this milestone.
+  # scripts/smoke_bedrock.py is a live-AWS-credentials smoke test, deliberately NOT run here.
