@@ -1,0 +1,257 @@
+"""The step-checkpointed agent loop (PLAN.md §4 — FR-7, the highest-risk requirement).
+
+One call to `run_agent_loop` is one Lambda invocation's worth of work: claim the run lease,
+rebuild state from CockroachDB (never from memory), take up to `max_steps` Converse
+round-trips (each committed atomically via `agent/persist.py::persist_step`), and either
+finalize the run or release the lease and ask to be continued.
+
+**A note on the two ways the loop can stop without finalizing (PLAN.md §4.2's "ran out of
+steps/time" branch, disambiguated here):** running out of the per-run `max_steps` BUDGET is
+a safety valve against a runaway/looping model (NFR-7 cost control) — the run is marked
+`failed`, not silently re-invoked forever. Running out of the invocation's TIME budget
+(`deadline`) is the FR-7 "survives the 15-minute Lambda cap" path — the lease is released and
+`invoke_continuation` is called so a fresh container picks up exactly where this one stopped.
+"""
+
+from __future__ import annotations
+
+import time
+from collections.abc import Callable
+from dataclasses import dataclass
+from uuid import UUID
+
+import psycopg
+
+from agent import config
+from agent.llm_client import LLMClient
+from agent.messages import assistant_message, rebuild_messages, tool_result_message
+from agent.persist import persist_step
+from agent.prompts import build_system_prompt
+from agent.tools import TOOL_SPECS, WriteDescriptor, execute_tool
+from memory import incident_store, run_step_store, run_store
+from memory.logging_config import get_logger
+from memory.models import AgentRun
+
+logger = get_logger(__name__)
+
+#: Every `agent_runs.status` other than `running` means the loop's work is done — a
+#: duplicate/late invocation for such a run must exit without calling Bedrock again.
+TERMINAL_RUN_STATUSES = run_store.VALID_STATUSES - {"running"}
+
+
+@dataclass(frozen=True, slots=True)
+class LoopOutcome:
+    """What happened during one `run_agent_loop` invocation."""
+
+    status: str  # lease_not_acquired | already_terminal | finalized | continued | lease_lost
+    run: AgentRun | None = None
+    final_incident_state: str | None = None
+
+
+def _next_status_for(descriptor: WriteDescriptor) -> str:
+    if descriptor.target_state == "awaiting_human":
+        return "awaiting_human"
+    if descriptor.target_state == "failed":
+        return "failed"
+    return "completed"  # mitigated (and any other non-awaiting_human/failed) -> run done
+
+
+def run_agent_loop(
+    conn: psycopg.Connection,
+    run_id: UUID,
+    *,
+    llm_client: LLMClient,
+    holder: str,
+    max_steps: int = config.MAX_STEPS,
+    lease_seconds: int = config.LEASE_DURATION_SECONDS,
+    similarity_threshold: float = config.SIMILARITY_THRESHOLD,
+    max_tokens: int = config.MAX_TOKENS,
+    temperature: float = config.TEMPERATURE,
+    deadline: float | None = None,
+    invoke_continuation: Callable[[UUID], None] | None = None,
+) -> LoopOutcome:
+    """Run (or resume) one agent triage loop for `run_id` (PLAN.md §4.2).
+
+    Args:
+        conn: An open psycopg connection.
+        run_id: The `agent_runs` row to drive.
+        llm_client: A real or fake `LLMClient` (never imported directly — see
+            `agent/llm_client.py`).
+        holder: An opaque identifier for this invocation (e.g. a Lambda request id or a
+            test-generated token), used as the lease owner.
+        max_steps: Hard cap on total steps for this run (NFR-7 cost control).
+        lease_seconds: Lease TTL, renewed every iteration.
+        similarity_threshold: The "seen this before" cosine similarity floor.
+        max_tokens: Converse `maxTokens` cap.
+        temperature: Converse `temperature` (0 for determinism, per NFR-7).
+        deadline: `time.monotonic()` value the invocation must stop before (e.g. derived
+            from a Lambda's remaining time). `None` means no time bound — only `max_steps`
+            applies (the default for tests and local dev).
+        invoke_continuation: Called with `run_id` when the loop stops due to the TIME
+            budget without finalizing, so a fresh invocation can resume. `None` (the
+            default) means "don't self-invoke" — the caller (e.g. a test) checks
+            `LoopOutcome.status == "continued"` and drives the next invocation itself.
+
+    Returns:
+        A `LoopOutcome` describing what happened.
+    """
+    run = run_store.claim_lease(conn, run_id, holder, lease_seconds=lease_seconds)
+    if run is None:
+        logger.info("agent_loop_lease_not_acquired", run_id=str(run_id), holder=holder)
+        return LoopOutcome(status="lease_not_acquired")
+
+    if run.status in TERMINAL_RUN_STATUSES:
+        run_store.release_lease(conn, run_id, holder)
+        logger.info("agent_loop_already_terminal", run_id=str(run_id), status=run.status)
+        return LoopOutcome(status="already_terminal", run=run)
+
+    incident = incident_store.get_incident(conn, run.incident_id)
+    if incident is None:
+        run_store.release_lease(conn, run_id, holder)
+        raise ValueError(f"agent run {run_id} references missing incident {run.incident_id}")
+
+    # FR-2: "On ingestion, an agent process transitions the incident to diagnosing." This is
+    # a one-time bootstrap transition on the run's first-ever step, done directly (not via
+    # a model tool call, so it happens deterministically) — safe to repeat across resumed
+    # invocations since a same-state transition is an idempotent no-op (PLAN.md §3.3).
+    if incident.state == "open":
+        incident, _changed = incident_store.update_incident_state(conn, incident.id, "diagnosing")
+
+    steps = run_step_store.get_run_steps(conn, run_id)
+    messages = rebuild_messages(steps)
+    system_prompt = build_system_prompt(
+        incident, similarity_threshold=similarity_threshold, max_steps=max_steps
+    )
+
+    step_index = run.step_index
+    while step_index < max_steps:
+        if deadline is not None and time.monotonic() >= deadline - config.SAFETY_MARGIN_SECONDS:
+            logger.info(
+                "agent_loop_time_budget_exhausted", run_id=str(run_id), step_index=step_index
+            )
+            run_store.release_lease(conn, run_id, holder)
+            if invoke_continuation is not None:
+                invoke_continuation(run_id)
+            return LoopOutcome(status="continued", run=run)
+
+        if not run_store.renew_lease(conn, run_id, holder, lease_seconds=lease_seconds):
+            logger.warning("agent_loop_lease_lost", run_id=str(run_id), step_index=step_index)
+            return LoopOutcome(status="lease_lost", run=run)
+
+        resp = llm_client.converse(
+            messages=messages,
+            tools=TOOL_SPECS,
+            system=system_prompt,
+            max_tokens=max_tokens,
+            temperature=temperature,
+        )
+        model_input = {"messages": messages}
+        model_output = {"content": resp.content, "stop_reason": resp.stop_reason}
+
+        if not resp.tool_uses:
+            # end_turn without a terminal tool call -> finalize with the model's own text.
+            descriptor = WriteDescriptor(
+                kind="event",
+                event_type="agent_message",
+                payload={"kind": "final_text", "text": resp.text},
+            )
+            persisted = persist_step(
+                conn,
+                run_id=run_id,
+                incident_id=incident.id,
+                step_index=step_index,
+                model_input=model_input,
+                model_output=model_output,
+                tool_name=None,
+                tool_input=None,
+                tool_result=None,
+                descriptors=[descriptor],
+                next_status="completed",
+            )
+            run_store.release_lease(conn, run_id, holder)
+            logger.info("agent_loop_finalized_end_turn", run_id=str(run_id))
+            return LoopOutcome(status="finalized", run=persisted.run, final_incident_state=None)
+
+        executed = [
+            (
+                block,
+                *execute_tool(
+                    conn,
+                    incident_id=incident.id,
+                    tool_name=block.name,
+                    tool_input=block.input,
+                    llm_client=llm_client,
+                    similarity_threshold=similarity_threshold,
+                ),
+            )
+            for block in resp.tool_uses
+        ]
+        tool_results = [result for _block, result, _descriptor in executed]
+        descriptors = [descriptor for _block, _result, descriptor in executed]
+        tool_name = ",".join(block.name for block, _r, _d in executed)
+        tool_input_list = [block.input for block, _r, _d in executed]
+
+        terminal_descriptor = next(
+            (d for d in descriptors if d.kind == "state_change" and d.terminal), None
+        )
+        next_status = _next_status_for(terminal_descriptor) if terminal_descriptor else "running"
+
+        persisted = persist_step(
+            conn,
+            run_id=run_id,
+            incident_id=incident.id,
+            step_index=step_index,
+            model_input=model_input,
+            model_output=model_output,
+            tool_name=tool_name,
+            tool_input=tool_input_list,
+            tool_result=tool_results,
+            descriptors=descriptors,
+            next_status=next_status,
+        )
+        run = persisted.run
+        messages = [
+            *messages,
+            assistant_message(resp),
+            tool_result_message(resp.content, tool_results),
+        ]
+
+        if terminal_descriptor:
+            run_store.release_lease(conn, run_id, holder)
+            logger.info(
+                "agent_loop_finalized",
+                run_id=str(run_id),
+                status=next_status,
+                target_state=terminal_descriptor.target_state,
+            )
+            return LoopOutcome(
+                status="finalized", run=run, final_incident_state=terminal_descriptor.target_state
+            )
+        step_index += 1
+
+    # Total step budget exhausted without a terminal tool call — a cost-control safety
+    # valve (NFR-7), not a "keep self-invoking forever" signal (see module docstring).
+    exhaustion_descriptor = WriteDescriptor(
+        kind="event",
+        event_type="agent_message",
+        payload={"kind": "max_steps_exceeded", "max_steps": max_steps},
+    )
+    persisted = persist_step(
+        conn,
+        run_id=run_id,
+        incident_id=incident.id,
+        step_index=step_index,
+        model_input={"messages": messages},
+        model_output={"content": [], "stop_reason": "max_steps_exceeded"},
+        tool_name=None,
+        tool_input=None,
+        tool_result=None,
+        descriptors=[exhaustion_descriptor],
+        next_status="failed",
+    )
+    run_store.release_lease(conn, run_id, holder)
+    logger.warning("agent_loop_max_steps_exceeded", run_id=str(run_id), max_steps=max_steps)
+    return LoopOutcome(status="finalized", run=persisted.run, final_incident_state=None)
+
+
+__all__ = ["TERMINAL_RUN_STATUSES", "LoopOutcome", "run_agent_loop"]
