@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 import { mockClient } from "./mockClient";
-import { INCIDENT_A_ID, staticFixtures } from "./mockFixtures";
+import { ApiError } from "./types";
+import { INCIDENT_A_ID, INCIDENT_B_ID, staticFixtures } from "./mockFixtures";
 
 describe("mockClient", () => {
   test("listIncidents returns the seeded incidents, newest first", async () => {
@@ -52,5 +53,27 @@ describe("mockClient", () => {
     // transition (FR-4), so state should remain unchanged.
     const afterInvalidAttempt = await mockClient.applySuggestedFix(created.incident_id);
     expect(afterInvalidAttempt.incident.state).toBe("open");
+  });
+
+  test("getIncident on a genuinely unknown id throws a non-retryable 404 ApiError, not a generic error", async () => {
+    await expect(mockClient.getIncident("this-id-does-not-exist")).rejects.toMatchObject({
+      status: 404,
+      retryable: false,
+    });
+    await expect(mockClient.getIncident("this-id-does-not-exist")).rejects.toBeInstanceOf(ApiError);
+  });
+
+  test("getIncident deep-links to incident B by fast-forwarding its spawn (HARD fix: no infinite loading/degraded state on a direct page load)", async () => {
+    // Regression test: a full page load directly on `/incidents/incident-b-checkout-pool-live`
+    // must not race the mock demo script's 2s scheduled spawn. `getIncident` must synchronously
+    // ensure B exists on first lookup, at its base `open` stage, rather than 404ing.
+    const detail = await mockClient.getIncident(INCIDENT_B_ID);
+    expect(detail.incident.id).toBe(INCIDENT_B_ID);
+    expect(detail.incident.state).toBe("open");
+    expect(detail.events.some((event) => event.event_type === "ingest")).toBe(true);
+
+    // Calling it again (as the poll cycle does) must not duplicate the spawn/ingest event.
+    const detailAgain = await mockClient.getIncident(INCIDENT_B_ID);
+    expect(detailAgain.events).toHaveLength(detail.events.length);
   });
 });

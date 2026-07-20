@@ -26,9 +26,15 @@ export function useReportPollingStatus(
 
   useEffect(() => {
     const current = latestRef.current;
+    // A non-retryable error (e.g. a 404 on an unknown incident id) means the request reached
+    // the server and got a definitive answer — the app IS connected. Only a retryable error
+    // (network failure, 5xx, 429) means "connection lost" and should flip the degraded banner;
+    // a bad id should render its own NotFound state instead (UX-SPEC §7.3 is about staleness,
+    // not per-request 404s).
+    const isConnectivityError = error !== null && error.retryable;
     current.report({
-      isLive: error === null,
-      lastGoodAt: error === null ? Date.now() : current.lastGoodAt,
+      isLive: !isConnectivityError,
+      lastGoodAt: isConnectivityError ? current.lastGoodAt : Date.now(),
       retry,
     });
   }, [data, error, retry]);

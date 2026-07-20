@@ -84,6 +84,7 @@
 
 .incident-row {
   position: relative;
+  cursor: pointer;
   background: var(--color-bg-surface-1);
   border: 1px solid var(--color-border-default);
   transition:
@@ -119,27 +120,23 @@
   box-shadow: var(--shadow-md);
 }
 
-/* Stretched-link pattern: the anchor's ::after covers the full <tr> so the entire row is a
-   click/tap target while remaining a single real, keyboard-operable link (not a table full of
-   nested anchors, which would be invalid HTML). */
+/* Full-row click target: `IncidentRow` attaches a real `onClick` handler to the `<tr>` itself
+   (a plain DOM listener, not a `position: absolute` pseudo-element stretched across a table
+   row — that technique proved unreliable for real pointer hit-testing inside table layout, see
+   coordinator smoke-test defect). The anchor below remains the single real, keyboard-operable
+   link for semantics/screen readers/native "open in new tab"; every `<td>` in the row is also
+   a click target via the row handler. */
 .incident-row__link {
-  position: static;
   color: inherit;
   text-decoration: none;
   display: inline-block;
   min-height: var(--target-min);
 }
 
-.incident-row__link::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-}
-
-.incident-row__link:focus-visible::after {
+.incident-row__link:focus-visible {
   outline: 2px solid var(--color-accent-cyan-500);
-  outline-offset: -2px;
-  border-radius: var(--radius-lg);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
 }
 
 .incident-row__title {

@@ -6,6 +6,7 @@ import {
   memoryFromG,
   staticFixtures,
 } from "./mockFixtures";
+import { ApiError } from "./types";
 import type {
   AgentRun,
   CreateIncidentPayload,
@@ -21,6 +22,10 @@ import type {
   ResolveIncidentPayload,
   ResolveIncidentResponse,
 } from "./types";
+
+/** Fixed run id for incident B's scripted loop — hoisted so both the timed schedule and the
+ * deep-link fast-forward path (below) reference the same run. */
+const INCIDENT_B_RUN_ID = "run-b-live";
 
 /**
  * In-memory mock mode (`VITE_MOCK=1`). Simulates the full SC-1 demo story so the dashboard is
@@ -109,58 +114,64 @@ function setState(incidentId: string, next: IncidentState) {
   }
 }
 
+/**
+ * Creates incident B ("the same failure again") at `open`, with its `agent_runs` header.
+ * Idempotent (a no-op if B already exists) so it's safe to call from both the timed schedule
+ * below *and* the deep-link fast-forward path in {@link toDetailResponse} — whichever happens
+ * first wins, and the other becomes a no-op.
+ */
+function spawnIncidentB(): void {
+  if (store.incidents.has(INCIDENT_B_ID)) return;
+
+  const incident: Incident = {
+    id: INCIDENT_B_ID,
+    service: "checkout-api",
+    severity: "sev1",
+    title: "DB connection pool exhausted — 502s spiking on checkout",
+    description:
+      "checkout-api returning 502s again. Pool saturation at 100/100, no matching " +
+      "traffic spike — looks like the same failure class as before.",
+    state: "open",
+    metadata: { region: "us-east-1" },
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
+  };
+  store.incidents.set(incident.id, incident);
+  store.events.set(incident.id, []);
+  store.memoryMatches.set(incident.id, []);
+  store.diagnoses.set(incident.id, null);
+  store.recallLatencyMs.set(incident.id, null);
+  store.agentRuns.set(incident.id, {
+    id: INCIDENT_B_RUN_ID,
+    incident_id: incident.id,
+    status: "running",
+    step_index: 0,
+    created_at: incident.created_at,
+    updated_at: incident.created_at,
+  });
+  pushEvent(incident.id, {
+    run_id: null,
+    step_index: null,
+    event_type: "ingest",
+    payload: { source: "chaos-simulator" },
+    created_at: incident.created_at,
+  });
+}
+
 /** Runs incident B's ~20s scripted agent loop. Idempotent: only fires once per module load. */
 let demoStarted = false;
 function startDemoScript() {
   if (demoStarted) return;
   demoStarted = true;
 
-  const runId = "run-b-live";
   const schedule: Array<[delayMs: number, action: () => void]> = [
-    [
-      2_000,
-      () => {
-        const incident: Incident = {
-          id: INCIDENT_B_ID,
-          service: "checkout-api",
-          severity: "sev1",
-          title: "DB connection pool exhausted — 502s spiking on checkout",
-          description:
-            "checkout-api returning 502s again. Pool saturation at 100/100, no matching " +
-            "traffic spike — looks like the same failure class as before.",
-          state: "open",
-          metadata: { region: "us-east-1" },
-          created_at: new Date().toISOString(),
-          updated_at: new Date().toISOString(),
-        };
-        store.incidents.set(incident.id, incident);
-        store.events.set(incident.id, []);
-        store.memoryMatches.set(incident.id, []);
-        store.diagnoses.set(incident.id, null);
-        store.recallLatencyMs.set(incident.id, null);
-        store.agentRuns.set(incident.id, {
-          id: runId,
-          incident_id: incident.id,
-          status: "running",
-          step_index: 0,
-          created_at: incident.created_at,
-          updated_at: incident.created_at,
-        });
-        pushEvent(incident.id, {
-          run_id: null,
-          step_index: null,
-          event_type: "ingest",
-          payload: { source: "chaos-simulator" },
-          created_at: incident.created_at,
-        });
-      },
-    ],
+    [2_000, spawnIncidentB],
     [3_500, () => setState(INCIDENT_B_ID, "diagnosing")],
     [
       5_500,
       () =>
         pushEvent(INCIDENT_B_ID, {
-          run_id: runId,
+          run_id: INCIDENT_B_RUN_ID,
           step_index: 1,
           event_type: "tool_call",
           payload: { tool: "embed_incident", durationMs: 812 },
@@ -174,7 +185,7 @@ function startDemoScript() {
         store.memoryMatches.set(INCIDENT_B_ID, [memoryFromA, memoryFromG]);
         store.recallLatencyMs.set(INCIDENT_B_ID, 240);
         pushEvent(INCIDENT_B_ID, {
-          run_id: runId,
+          run_id: INCIDENT_B_RUN_ID,
           step_index: 2,
           event_type: "tool_call",
           payload: {
@@ -190,7 +201,7 @@ function startDemoScript() {
       10_500,
       () =>
         pushEvent(INCIDENT_B_ID, {
-          run_id: runId,
+          run_id: INCIDENT_B_RUN_ID,
           step_index: 3,
           event_type: "agent_message",
           payload: { text: "This matches a pool-exhaustion pattern seen 14 days ago." },
@@ -208,7 +219,7 @@ function startDemoScript() {
         };
         store.diagnoses.set(INCIDENT_B_ID, diagnosis);
         pushEvent(INCIDENT_B_ID, {
-          run_id: runId,
+          run_id: INCIDENT_B_RUN_ID,
           step_index: 4,
           event_type: "diagnosis",
           payload: { ...diagnosis },
@@ -220,7 +231,7 @@ function startDemoScript() {
       15_500,
       () =>
         pushEvent(INCIDENT_B_ID, {
-          run_id: runId,
+          run_id: INCIDENT_B_RUN_ID,
           step_index: 5,
           event_type: "remediation",
           payload: {
@@ -251,7 +262,18 @@ function startDemoScript() {
 
 startDemoScript();
 
+/**
+ * Looks up an incident's detail, first fast-forwarding a deep link to incident B into
+ * existence if the page loaded before its 2s scheduled spawn had fired (HARD fix: a full page
+ * load directly on `/incidents/incident-b-checkout-pool-live` must not race the timer). Any
+ * other unrecognized id returns `null` — a genuinely unknown incident, not a connection
+ * failure — so the caller can render NotFound instead of spinning forever.
+ */
 function toDetailResponse(id: string): IncidentDetailResponse | null {
+  if (id === INCIDENT_B_ID) {
+    spawnIncidentB();
+  }
+
   const incident = store.incidents.get(id);
   if (!incident) return null;
   return {
@@ -264,9 +286,11 @@ function toDetailResponse(id: string): IncidentDetailResponse | null {
   };
 }
 
+/** Throws a proper 404 `ApiError` (non-retryable) for an unknown id — never a generic `Error`,
+ * so callers/`usePolling` never conflate "not found" with a retryable connectivity failure. */
 function requireDetail(id: string): IncidentDetailResponse {
   const detail = toDetailResponse(id);
-  if (!detail) throw new Error(`Mock incident not found: ${id}`);
+  if (!detail) throw new ApiError(`Incident not found: ${id}`, 404, false);
   return detail;
 }
 

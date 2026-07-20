@@ -19,7 +19,17 @@ export const MATCH_STRENGTH_LABEL: Record<MatchStrength, string> = {
   weak: "Weak match",
 };
 
-/** Short incident id fragment for compact mono display (e.g. `inc_8f2a1c`), UX-SPEC §2.3. */
+/** Short incident id fragment for compact mono display (e.g. `inc_8f2a1c`), UX-SPEC §2.3.
+ *
+ * A trailing `…` is appended whenever the id was actually shortened, so the truncation reads
+ * as intentional (an ellipsis) rather than an arbitrary mid-word clip — this matters for the
+ * mock fixtures' human-readable ids (e.g. `incident-b-checkout-pool-live`), which otherwise
+ * produce an oddly-clipped `inc_incide` with no visual cue that it's abbreviated. Pair with a
+ * `title` attribute carrying the full id at the call site so the untruncated value is always
+ * available on hover/focus. */
 export function shortId(id: string, prefix = "inc"): string {
-  return `${prefix}_${id.replace(/-/g, "").slice(0, 6)}`;
+  const stripped = id.replace(/-/g, "");
+  const truncated = stripped.slice(0, 6);
+  const wasTruncated = stripped.length > truncated.length;
+  return `${prefix}_${truncated}${wasTruncated ? "…" : ""}`;
 }

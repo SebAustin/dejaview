@@ -35,6 +35,19 @@
   color: var(--color-text-tertiary);
 }
 
+/* The short id already ends in an intentional "…" (lib/utils/format.ts::shortId) when
+   truncated; this ellipsis is a defensive fallback so a very long id on a narrow viewport
+   truncates via CSS rather than wrapping/overflowing awkwardly — `title` on the element (set
+   at the call site) always carries the full id. */
+.detail__meta-id {
+  display: inline-block;
+  max-width: 16ch;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  vertical-align: bottom;
+}
+
 .detail__grid {
   display: grid;
   grid-template-columns: 1fr;

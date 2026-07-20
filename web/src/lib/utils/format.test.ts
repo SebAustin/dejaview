@@ -19,7 +19,12 @@ describe("matchStrength", () => {
 });
 
 describe("shortId", () => {
-  test("formats a compact mono incident id", () => {
-    expect(shortId("8f2a1c34-aaaa-bbbb-cccc-000000000000")).toBe("inc_8f2a1c");
+  test("formats a compact mono incident id with a trailing ellipsis when truncated", () => {
+    expect(shortId("8f2a1c34-aaaa-bbbb-cccc-000000000000")).toBe("inc_8f2a1c…");
+  });
+
+  test("does not append an ellipsis when the id is already short enough (no truncation occurred)", () => {
+    expect(shortId("abc123")).toBe("inc_abc123");
+    expect(shortId("ab-12")).toBe("inc_ab12");
   });
 });

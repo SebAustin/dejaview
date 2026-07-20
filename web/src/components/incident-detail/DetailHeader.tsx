@@ -27,7 +27,9 @@ export function DetailHeader({ incident, headingRef }: DetailHeaderProps) {
         <StateStepper state={incident.state} />
         <p className="detail__meta">
           opened <span title={absoluteTime(incident.created_at)}>{relativeTime(incident.created_at)}</span> ·{" "}
-          {shortId(incident.id)}
+          <span className="detail__meta-id" title={incident.id}>
+            {shortId(incident.id)}
+          </span>
         </p>
       </div>
     </>

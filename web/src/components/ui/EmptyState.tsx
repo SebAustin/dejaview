@@ -1,4 +1,5 @@
 import type { ReactNode } from "react";
+import { Link } from "react-router-dom";
 import { EchoNoReturnIcon } from "../icons/EchoNoReturnIcon";
 import { WordmarkIcon } from "../icons/WordmarkIcon";
 import "./empty-state.css";
@@ -53,6 +54,25 @@ export function EmptyTimeline() {
       icon={<WordmarkIcon size={32} />}
       heading="No activity yet."
       body="Events will appear here as the agent works."
+    />
+  );
+}
+
+/** A deep link to an incident id that doesn't exist (never rendered — never mind waiting —
+ * on a permanent 404). Deliberately distinct from the degraded-connection banner: the app IS
+ * connected, this specific incident just isn't there. */
+export function IncidentNotFound() {
+  return (
+    <EmptyState
+      icon={<EchoNoReturnIcon size={40} />}
+      heading="Incident not found."
+      body={
+        <>
+          This incident doesn't exist, or hasn't arrived yet.{" "}
+          <Link to="/">← Back to board</Link>
+        </>
+      }
+      centered
     />
   );
 }

@@ -38,6 +38,7 @@ export function usePolling<T>(fetchFn: () => Promise<T>): PollingState<T> {
 
   const runFetch = useCallback(async () => {
     const requestId = ++requestIdRef.current;
+    let shouldReschedule = true;
     try {
       const result = await fetchFnRef.current();
       if (requestId !== requestIdRef.current) return; // superseded by a newer poll/refetch
@@ -46,19 +47,25 @@ export function usePolling<T>(fetchFn: () => Promise<T>): PollingState<T> {
       setLastUpdatedAt(Date.now());
     } catch (cause) {
       if (requestId !== requestIdRef.current) return;
-      setError(
+      const apiError =
         cause instanceof ApiError
           ? cause
-          : new ApiError(cause instanceof Error ? cause.message : "Unknown error", null, true),
-      );
+          : new ApiError(cause instanceof Error ? cause.message : "Unknown error", null, true);
+      setError(apiError);
+      // A non-retryable error (e.g. 404 "incident not found") won't resolve by polling again —
+      // stop the loop rather than hammering a dead id every few seconds. `refetch()` (the
+      // degraded banner's "Retry now") can still trigger one more attempt on demand.
+      shouldReschedule = apiError.retryable;
     } finally {
       if (requestId === requestIdRef.current) setIsLoading(false);
     }
 
-    timeoutRef.current = setTimeout(
-      () => void runFetch(),
-      isVisibleRef.current ? ACTIVE_INTERVAL_MS : HIDDEN_INTERVAL_MS,
-    );
+    if (shouldReschedule) {
+      timeoutRef.current = setTimeout(
+        () => void runFetch(),
+        isVisibleRef.current ? ACTIVE_INTERVAL_MS : HIDDEN_INTERVAL_MS,
+      );
+    }
   }, []);
 
   const refetch = useCallback(() => {

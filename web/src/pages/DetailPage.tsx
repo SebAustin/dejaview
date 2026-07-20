@@ -11,6 +11,7 @@ import { DiagnosisCard } from "../components/incident-detail/DiagnosisCard";
 import { MemoryPanel } from "../components/incident-detail/MemoryPanel";
 import { ReasoningTimeline } from "../components/incident-detail/ReasoningTimeline";
 import { ResolveModal } from "../components/incident-detail/ResolveModal";
+import { IncidentNotFound } from "../components/ui/EmptyState";
 import { toPercent } from "../lib/utils/format";
 import "../components/incident-detail/detail-layout.css";
 
@@ -35,6 +36,17 @@ export function DetailPage() {
     return (
       <div className="container detail">
         <p role="alert">No incident id in the URL.</p>
+      </div>
+    );
+  }
+
+  // A 404 is a permanent, definitive answer ("this id doesn't exist") — never conflate it with
+  // a retryable connection failure (which instead drives the shared degraded banner). Checked
+  // before the `!data` loading branch so a bad deep link doesn't spin forever (HARD fix).
+  if (error?.status === 404) {
+    return (
+      <div className="container detail">
+        <IncidentNotFound />
       </div>
     );
   }
