@@ -1,0 +1,235 @@
+"""Transactional store operations for `dejaview.agent_runs` (FR-7), including the
+concurrency lease (PLAN.md §4.3, SC-6).
+
+`claim_lease` is the mechanism that makes at-least-once Lambda event delivery safe: it's an
+atomic `UPDATE ... WHERE locked_until IS NULL OR locked_until < now() RETURNING ...`. Exactly
+one concurrent caller gets a row back; everyone else gets `None` and must exit without
+calling Bedrock again (`tests/integration/test_run_lease.py`).
+"""
+
+from __future__ import annotations
+
+from typing import Any
+from uuid import UUID
+
+import psycopg
+from psycopg.rows import tuple_row
+
+from memory.logging_config import get_logger
+from memory.models import AgentRun
+from memory.retry import run_in_txn
+
+logger = get_logger(__name__)
+
+VALID_STATUSES = frozenset({"running", "awaiting_human", "completed", "failed"})
+DEFAULT_LEASE_SECONDS = 90
+
+_SELECT_COLUMNS = (
+    "id, incident_id, status, step_index, locked_by, locked_until, created_at, updated_at"
+)
+
+
+class ValidationError(ValueError):
+    """Raised when agent-run input fails app-layer validation before hitting SQL."""
+
+
+def _row_to_run(row: tuple[Any, ...]) -> AgentRun:
+    (id_, incident_id, status, step_index, locked_by, locked_until, created_at, updated_at) = row
+    return AgentRun(
+        id=id_,
+        incident_id=incident_id,
+        status=status,
+        step_index=step_index,
+        locked_by=locked_by,
+        locked_until=locked_until,
+        created_at=created_at,
+        updated_at=updated_at,
+    )
+
+
+def create_run(
+    conn: psycopg.Connection,
+    *,
+    incident_id: UUID,
+    max_retries: int | None = None,
+) -> AgentRun:
+    """Create a new agent-run header in status `running`, step 0, no lease held."""
+
+    def _txn(cur: psycopg.Cursor) -> AgentRun:
+        cur.execute(
+            f"""
+            INSERT INTO dejaview.agent_runs (incident_id)
+            VALUES (%s)
+            RETURNING {_SELECT_COLUMNS}
+            """,
+            (incident_id,),
+        )
+        return _row_to_run(cur.fetchone())
+
+    kwargs = {} if max_retries is None else {"max_retries": max_retries}
+    run = run_in_txn(conn, _txn, **kwargs)
+    logger.info("agent_run_created", run_id=str(run.id), incident_id=str(incident_id))
+    return run
+
+
+def get_run(conn: psycopg.Connection, run_id: UUID) -> AgentRun | None:
+    """Fetch one agent run by id, or None if it doesn't exist (read-only)."""
+    with conn.cursor(row_factory=tuple_row) as cur:
+        cur.execute(f"SELECT {_SELECT_COLUMNS} FROM dejaview.agent_runs WHERE id = %s", (run_id,))
+        row = cur.fetchone()
+    conn.commit()
+    return _row_to_run(row) if row else None
+
+
+def claim_lease(
+    conn: psycopg.Connection,
+    run_id: UUID,
+    holder: str,
+    *,
+    lease_seconds: int = DEFAULT_LEASE_SECONDS,
+    max_retries: int | None = None,
+) -> AgentRun | None:
+    """Atomically claim the run lease if it's free or expired (PLAN.md §4.3).
+
+    Args:
+        conn: An open psycopg connection.
+        run_id: The agent run to claim.
+        holder: An opaque identifier for this invocation/container (e.g. Lambda request id).
+        lease_seconds: How long the claimed lease is valid before it can be reclaimed.
+        max_retries: Optional override for the 40001 retry budget.
+
+    Returns:
+        The claimed `AgentRun` if this call won the lease; `None` if the run doesn't exist
+        or another holder currently owns an unexpired lease (concurrent double-delivery).
+    """
+    if not holder:
+        raise ValidationError("holder must be a non-empty string")
+
+    def _txn(cur: psycopg.Cursor) -> AgentRun | None:
+        cur.execute(
+            f"""
+            UPDATE dejaview.agent_runs
+            SET locked_by = %s,
+                locked_until = now() + (%s * INTERVAL '1 second'),
+                updated_at = now()
+            WHERE id = %s AND (locked_until IS NULL OR locked_until < now())
+            RETURNING {_SELECT_COLUMNS}
+            """,
+            (holder, lease_seconds, run_id),
+        )
+        row = cur.fetchone()
+        return _row_to_run(row) if row else None
+
+    kwargs = {} if max_retries is None else {"max_retries": max_retries}
+    run = run_in_txn(conn, _txn, **kwargs)
+    logger.info("lease_claim_attempted", run_id=str(run_id), holder=holder, claimed=run is not None)
+    return run
+
+
+def renew_lease(
+    conn: psycopg.Connection,
+    run_id: UUID,
+    holder: str,
+    *,
+    lease_seconds: int = DEFAULT_LEASE_SECONDS,
+    max_retries: int | None = None,
+) -> bool:
+    """Extend the lease `holder` currently owns. Returns False if it no longer owns it."""
+
+    def _txn(cur: psycopg.Cursor) -> bool:
+        cur.execute(
+            """
+            UPDATE dejaview.agent_runs
+            SET locked_until = now() + (%s * INTERVAL '1 second'), updated_at = now()
+            WHERE id = %s AND locked_by = %s
+            RETURNING id
+            """,
+            (lease_seconds, run_id, holder),
+        )
+        return cur.fetchone() is not None
+
+    kwargs = {} if max_retries is None else {"max_retries": max_retries}
+    return run_in_txn(conn, _txn, **kwargs)
+
+
+def release_lease(
+    conn: psycopg.Connection,
+    run_id: UUID,
+    holder: str,
+    *,
+    max_retries: int | None = None,
+) -> bool:
+    """Release the lease `holder` currently owns. Returns False if it no longer owns it."""
+
+    def _txn(cur: psycopg.Cursor) -> bool:
+        cur.execute(
+            """
+            UPDATE dejaview.agent_runs
+            SET locked_by = NULL, locked_until = NULL, updated_at = now()
+            WHERE id = %s AND locked_by = %s
+            RETURNING id
+            """,
+            (run_id, holder),
+        )
+        return cur.fetchone() is not None
+
+    kwargs = {} if max_retries is None else {"max_retries": max_retries}
+    return run_in_txn(conn, _txn, **kwargs)
+
+
+def advance_step(
+    conn: psycopg.Connection,
+    run_id: UUID,
+    *,
+    step_index: int,
+    status: str | None = None,
+    max_retries: int | None = None,
+) -> AgentRun:
+    """Bump `agent_runs.step_index` (and optionally `status`) after a step commits.
+
+    Raises:
+        ValidationError: `status` is not None and not one of `VALID_STATUSES`, or the run
+            doesn't exist.
+    """
+    if status is not None and status not in VALID_STATUSES:
+        raise ValidationError(f"status must be one of {sorted(VALID_STATUSES)}, got {status!r}")
+
+    def _txn(cur: psycopg.Cursor) -> AgentRun:
+        if status is None:
+            cur.execute(
+                f"""
+                UPDATE dejaview.agent_runs SET step_index = %s, updated_at = now()
+                WHERE id = %s
+                RETURNING {_SELECT_COLUMNS}
+                """,
+                (step_index, run_id),
+            )
+        else:
+            cur.execute(
+                f"""
+                UPDATE dejaview.agent_runs SET step_index = %s, status = %s, updated_at = now()
+                WHERE id = %s
+                RETURNING {_SELECT_COLUMNS}
+                """,
+                (step_index, status, run_id),
+            )
+        row = cur.fetchone()
+        if row is None:
+            raise ValidationError(f"agent run {run_id} does not exist")
+        return _row_to_run(row)
+
+    kwargs = {} if max_retries is None else {"max_retries": max_retries}
+    return run_in_txn(conn, _txn, **kwargs)
+
+
+__all__ = [
+    "DEFAULT_LEASE_SECONDS",
+    "VALID_STATUSES",
+    "ValidationError",
+    "advance_step",
+    "claim_lease",
+    "create_run",
+    "get_run",
+    "release_lease",
+    "renew_lease",
+]
