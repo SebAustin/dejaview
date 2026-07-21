@@ -156,18 +156,37 @@ class FakeLLMClient:
 
 
 _DESCRIPTION_RE = re.compile(r"^\s*description:\s*(.+)$", re.MULTILINE)
+_INCIDENT_REPORT_RE = re.compile(r"<incident_report>(.*?)</incident_report>", re.DOTALL)
 _DEFAULT_SIMILARITY_THRESHOLD = 0.75
 
 
-def _description_from_system_prompt(system: str) -> str:
-    """Pull the incident description back out of `agent.prompts.build_system_prompt`'s
-    rendered text — the only place the actual symptom text lives (tool inputs don't carry
-    it; see `agent/prompts.py`'s template). Falls back to the whole prompt if the expected
-    line isn't found, so `RuleBasedLLMClient` degrades rather than crashing on a
-    differently-worded prompt.
+def _incident_report_from_messages(messages: list[dict[str, Any]]) -> str:
+    """Pull the `<incident_report>` block back out of the kickoff user turn
+    (`agent.messages.initial_messages`) — since SECURITY.md F3's remediation, this is the
+    only place the incident's title/description/service live (never the system prompt).
+    Falls back to the first user message's raw text if the tags aren't found, so
+    `RuleBasedLLMClient` degrades rather than crashing on a differently-shaped message.
     """
-    match = _DESCRIPTION_RE.search(system)
-    return match.group(1).strip() if match else system
+    user_texts = [
+        block["text"]
+        for message in messages
+        if message.get("role") == "user"
+        for block in message.get("content", [])
+        if block.get("text")
+    ]
+    for text in user_texts:
+        match = _INCIDENT_REPORT_RE.search(text)
+        if match:
+            return match.group(1).strip()
+    return user_texts[0] if user_texts else ""
+
+
+def _description_from_incident_report(report: str) -> str:
+    """Pull just the `description:` line back out of an `<incident_report>` block's text
+    (falls back to the whole block if the line isn't found).
+    """
+    match = _DESCRIPTION_RE.search(report)
+    return match.group(1).strip() if match else report
 
 
 def _tool_names_called(messages: list[dict[str, Any]]) -> set[str]:
@@ -242,7 +261,8 @@ class RuleBasedLLMClient:
         called = _tool_names_called(messages)
 
         if "search_memory" not in called:
-            query_text = _description_from_system_prompt(system)
+            report = _incident_report_from_messages(messages)
+            query_text = _description_from_incident_report(report)
             search_input = {"query_text": query_text, "top_k": self._top_k}
             return tool_use_turn([("search_memory", search_input)])
 

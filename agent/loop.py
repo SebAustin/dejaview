@@ -118,7 +118,7 @@ def run_agent_loop(
         incident, _changed = incident_store.update_incident_state(conn, incident.id, "diagnosing")
 
     steps = run_step_store.get_run_steps(conn, run_id)
-    messages = rebuild_messages(steps)
+    messages = rebuild_messages(steps, incident)
     system_prompt = build_system_prompt(
         incident, similarity_threshold=similarity_threshold, max_steps=max_steps
     )

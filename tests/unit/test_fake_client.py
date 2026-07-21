@@ -3,18 +3,24 @@
 from __future__ import annotations
 
 import math
+from datetime import UTC, datetime
+from uuid import uuid4
 
 import pytest
 
 from agent.fake_client import (
     EMBEDDING_DIM,
     FakeLLMClient,
+    RuleBasedLLMClient,
     ScriptExhaustedError,
     SimulatedCrashError,
     end_turn,
     fake_embed,
     tool_use_turn,
 )
+from agent.messages import initial_messages, tool_result_message
+from agent.prompts import build_system_prompt
+from memory.models import Incident
 
 
 def _cosine(a: list[float], b: list[float]) -> float:
@@ -107,3 +113,122 @@ def test_fake_llm_client_records_call_args() -> None:
     )
     assert client.converse_calls[0]["system"] == "sys"
     assert client.converse_calls[0]["message_count"] == 1
+
+
+# --- RuleBasedLLMClient (make demo-local's live autopilot) ---------------------------------
+# SECURITY.md F3 moved the incident's title/description/service out of the system prompt
+# into a delimited `<incident_report>` user turn (agent/messages.py); these tests pin down
+# that RuleBasedLLMClient still finds the right query text from the NEW message shape,
+# not the (now description-free) system prompt.
+
+_NOW = datetime.now(tz=UTC)
+
+
+def _incident(**overrides: object) -> Incident:
+    defaults = {
+        "id": uuid4(),
+        "service": "checkout-api",
+        "severity": "sev2",
+        "title": "DB pool exhausted",
+        "description": "connection pool exhausted: max_connections limit reached",
+        "state": "diagnosing",
+        "metadata": {},
+        "created_at": _NOW,
+        "updated_at": _NOW,
+    }
+    defaults.update(overrides)
+    return Incident(**defaults)
+
+
+def test_rule_based_client_first_call_searches_memory_with_the_incidents_description() -> None:
+    incident = _incident()
+    messages = initial_messages(incident)
+    system = build_system_prompt(incident, similarity_threshold=0.75, max_steps=8)
+    client = RuleBasedLLMClient()
+
+    result = client.converse(
+        messages=messages, tools=[], system=system, max_tokens=10, temperature=0
+    )
+
+    assert result.tool_uses[0].name == "search_memory"
+    assert result.tool_uses[0].input["query_text"] == incident.description
+
+
+def test_rule_based_client_cites_the_top_match_when_above_threshold() -> None:
+    incident = _incident()
+    search_turn = tool_use_turn([("search_memory", {"query_text": incident.description})])
+    top_match = {
+        "id": "m1",
+        "content": "raise max_connections and add a circuit breaker",
+        "similarity": 0.91,
+    }
+    tool_result = {
+        "matches": [top_match],
+        "threshold": 0.75,
+        "any_above_threshold": True,
+    }
+    messages = [
+        *initial_messages(incident),
+        {"role": "assistant", "content": search_turn.content},
+        tool_result_message(search_turn.content, [tool_result]),
+    ]
+    system = build_system_prompt(incident, similarity_threshold=0.75, max_steps=8)
+    client = RuleBasedLLMClient(similarity_threshold=0.75)
+
+    result = client.converse(
+        messages=messages, tools=[], system=system, max_tokens=10, temperature=0
+    )
+
+    assert result.tool_uses[0].name == "propose_diagnosis"
+    assert result.tool_uses[0].input["cited_memory_ids"] == ["m1"]
+
+
+def test_rule_based_client_honestly_reports_no_precedent_below_threshold() -> None:
+    incident = _incident()
+    search_turn = tool_use_turn([("search_memory", {"query_text": incident.description})])
+    tool_result = {"matches": [], "threshold": 0.75, "any_above_threshold": False}
+    messages = [
+        *initial_messages(incident),
+        {"role": "assistant", "content": search_turn.content},
+        tool_result_message(search_turn.content, [tool_result]),
+    ]
+    system = build_system_prompt(incident, similarity_threshold=0.75, max_steps=8)
+    client = RuleBasedLLMClient(similarity_threshold=0.75)
+
+    result = client.converse(
+        messages=messages, tools=[], system=system, max_tokens=10, temperature=0
+    )
+
+    assert result.tool_uses[0].name == "propose_diagnosis"
+    assert result.tool_uses[0].input["cited_memory_ids"] == []
+    assert "first time" in result.tool_uses[0].input["text"].lower()
+
+
+def test_rule_based_client_ends_the_turn_once_mark_state_has_been_called() -> None:
+    incident = _incident()
+    search_turn = tool_use_turn([("search_memory", {"query_text": incident.description})])
+    diagnosis_turn = tool_use_turn(
+        [("propose_diagnosis", {"text": "x", "cited_memory_ids": [], "confidence": 0.3})]
+    )
+    mark_state_turn = tool_use_turn(
+        [("mark_state", {"new_state": "awaiting_human", "reason": "no precedent found"})]
+    )
+    tool_result = {"matches": [], "threshold": 0.75, "any_above_threshold": False}
+    messages = [
+        *initial_messages(incident),
+        {"role": "assistant", "content": search_turn.content},
+        tool_result_message(search_turn.content, [tool_result]),
+        {"role": "assistant", "content": diagnosis_turn.content},
+        tool_result_message(diagnosis_turn.content, [{"accepted": True}]),
+        {"role": "assistant", "content": mark_state_turn.content},
+        tool_result_message(mark_state_turn.content, [{"accepted": True}]),
+    ]
+    system = build_system_prompt(incident, similarity_threshold=0.75, max_steps=8)
+    client = RuleBasedLLMClient(similarity_threshold=0.75)
+
+    result = client.converse(
+        messages=messages, tools=[], system=system, max_tokens=10, temperature=0
+    )
+
+    assert result.stop_reason == "end_turn"
+    assert result.tool_uses == []
