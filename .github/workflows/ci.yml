@@ -34,6 +34,21 @@ jobs:
       - run: uv sync --all-groups
       - run: uv run pytest -m "not integration" -q
 
+  security:
+    name: dependency audit (pip-audit, SECURITY.md F5)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          version: ${{ env.UV_VERSION }}
+      - run: uv sync --all-groups
+      # Scans every dependency actually pinned in uv.lock (runtime + dev) for known CVEs
+      # and fails the build on any finding — closes SECURITY.md F5 ("No dependency/secret
+      # scan in CI"). `pip-audit` is a uv dev-dependency (pyproject.toml), so no ad-hoc
+      # `uvx`/network tool-fetch is needed here.
+      - run: uv run pip-audit
+
   integration:
     name: integration tests + coverage gate (local CockroachDB)
     runs-on: ubuntu-latest

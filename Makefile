@@ -1,4 +1,4 @@
-.PHONY: sync lint format format-check test-unit test-integration test ci migrate smoke-bedrock api-local seed demo-local
+.PHONY: sync lint format format-check test-unit test-integration test coverage audit ci migrate smoke-bedrock api-local seed demo-local
 
 # One-time / per-dependency-change environment sync.
 sync:
@@ -32,6 +32,11 @@ test:
 coverage:
 	uv run pytest --cov --cov-report=term-missing
 
+# Dependency vulnerability scan (SECURITY.md F5) — scans every package pinned in uv.lock
+# (runtime + dev) for known CVEs and fails on any finding.
+audit:
+	uv run pip-audit
+
 # Apply memory/schema.sql (incl. the cosine-opclass vector index) and wait for the
 # background index-build job. DATABASE_URL must be set (see .env.example).
 migrate:
@@ -57,5 +62,5 @@ seed:
 demo-local:
 	uv run python -m scripts.demo_local
 
-# The mandatory pre-done gate: lint + format check + full coverage-gated test suite.
-ci: lint format-check coverage
+# The mandatory pre-done gate: lint + format check + full coverage-gated test suite + audit.
+ci: lint format-check coverage audit
