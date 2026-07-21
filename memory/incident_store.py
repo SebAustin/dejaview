@@ -28,6 +28,16 @@ _SELECT_COLUMNS = (
     "id, service, severity, title, description, state, metadata, created_at, updated_at"
 )
 
+_LIST_FILTERED_SQL = f"""
+SELECT {_SELECT_COLUMNS} FROM dejaview.incidents
+WHERE state = %(state)s ORDER BY created_at DESC LIMIT %(limit)s
+"""
+
+_LIST_UNFILTERED_SQL = f"""
+SELECT {_SELECT_COLUMNS} FROM dejaview.incidents
+ORDER BY created_at DESC LIMIT %(limit)s
+"""
+
 
 class ValidationError(ValueError):
     """Raised when incident input fails app-layer validation before hitting SQL."""
@@ -129,24 +139,37 @@ def list_incidents(
         raise ValidationError("limit must be positive")
     with conn.cursor(row_factory=tuple_row) as cur:
         if state is not None:
-            cur.execute(
-                f"""
-                SELECT {_SELECT_COLUMNS} FROM dejaview.incidents
-                WHERE state = %s ORDER BY created_at DESC LIMIT %s
-                """,
-                (state, limit),
-            )
+            cur.execute(_LIST_FILTERED_SQL, {"state": state, "limit": limit})
         else:
-            cur.execute(
-                f"""
-                SELECT {_SELECT_COLUMNS} FROM dejaview.incidents
-                ORDER BY created_at DESC LIMIT %s
-                """,
-                (limit,),
-            )
+            cur.execute(_LIST_UNFILTERED_SQL, {"limit": limit})
         rows = cur.fetchall()
     conn.commit()
     return [_row_to_incident(row) for row in rows]
+
+
+def explain_list_incidents(
+    conn: psycopg.Connection,
+    *,
+    state: str | None = None,
+    limit: int = 50,
+) -> str:
+    """Run `EXPLAIN` on the exact `list_incidents` query and return the plan as one string.
+
+    Runs the identical SQL text `list_incidents` executes (just `state=None` vs. filtered),
+    the same pattern `memory/vector_store.py::explain_recall` uses, so
+    `tests/integration/test_incident_store.py` can assert the unfiltered path uses
+    `incidents_created_idx` instead of a full scan (docs/COCKROACHDB_REVIEW.md §1).
+    """
+    if limit <= 0:
+        raise ValidationError("limit must be positive")
+    with conn.cursor(row_factory=tuple_row) as cur:
+        if state is not None:
+            cur.execute(f"EXPLAIN {_LIST_FILTERED_SQL}", {"state": state, "limit": limit})
+        else:
+            cur.execute(f"EXPLAIN {_LIST_UNFILTERED_SQL}", {"limit": limit})
+        rows = cur.fetchall()
+    conn.commit()
+    return "\n".join(str(row[0]) for row in rows)
 
 
 def update_incident_state(
@@ -230,6 +253,7 @@ __all__ = [
     "ALL_STATES",
     "ValidationError",
     "create_incident",
+    "explain_list_incidents",
     "get_incident",
     "list_incidents",
     "update_incident_state",

@@ -24,6 +24,13 @@ CREATE TABLE IF NOT EXISTS dejaview.incidents (
   updated_at  TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS incidents_state_created_idx ON dejaview.incidents (state, created_at DESC);
+-- The unfiltered "list all incidents" path (list_incidents(state=None), FR-8 default
+-- dashboard view) has no `state` predicate to drive the index above, so it fell back to a
+-- full table scan + sort (docs/COCKROACHDB_REVIEW.md §1, VERIFIED live: `spans: FULL SCAN`
+-- against `incidents@incidents_pkey`, with CRDB's own optimizer recommending this exact
+-- index). `created_at DESC` alone covers the unfiltered `ORDER BY created_at DESC LIMIT`
+-- shape without needing the `state` leading column.
+CREATE INDEX IF NOT EXISTS incidents_created_idx ON dejaview.incidents (created_at DESC);
 
 -- Append-only audit timeline (FR-5). Monotonic per-incident seq computed inside the same
 -- txn as the insert (memory/event_store.py). run_id/step_index carry agent-loop provenance

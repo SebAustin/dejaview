@@ -66,6 +66,27 @@ def test_list_incidents_filters_by_state(db_conn: psycopg.Connection) -> None:
     assert incident.id in [i.id for i in diagnosing_incidents]
 
 
+def test_explain_unfiltered_list_does_not_full_scan(db_conn: psycopg.Connection) -> None:
+    """docs/COCKROACHDB_REVIEW.md §1: the unfiltered dashboard-list path must use
+    `incidents_created_idx`, not fall back to a full scan + sort on `incidents@incidents_pkey`.
+    """
+    _make_incident(db_conn)
+
+    plan = incident_store.explain_list_incidents(db_conn, state=None, limit=50)
+
+    assert "full scan" not in plan.lower(), plan
+    assert "incidents_created_idx" in plan, plan
+
+
+def test_explain_filtered_list_still_uses_state_created_idx(db_conn: psycopg.Connection) -> None:
+    """The filtered path (state=...) should keep using the existing composite index."""
+    _make_incident(db_conn)
+
+    plan = incident_store.explain_list_incidents(db_conn, state="open", limit=50)
+
+    assert "incidents_state_created_idx" in plan, plan
+
+
 def test_valid_transition_updates_state_and_marks_changed(db_conn: psycopg.Connection) -> None:
     incident = _make_incident(db_conn)
 
