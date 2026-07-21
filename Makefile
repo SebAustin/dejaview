@@ -1,4 +1,4 @@
-.PHONY: sync lint format format-check test-unit test-integration test coverage audit ci migrate smoke-bedrock api-local seed demo-local
+.PHONY: sync lint format format-check test-unit test-integration test coverage audit ci migrate smoke-bedrock api-local seed demo-local build-ApiFunction build-AgentFunction
 
 # One-time / per-dependency-change environment sync.
 sync:
@@ -64,3 +64,27 @@ demo-local:
 
 # The mandatory pre-done gate: lint + format check + full coverage-gated test suite + audit.
 ci: lint format-check coverage audit
+
+# --- AWS SAM custom build targets (infra/template.yaml Metadata: BuildMethod: makefile) ---
+# Invoked by `sam build` as `make build-<FunctionLogicalId>`, cwd = this repo root (the
+# functions' CodeUri), with $ARTIFACTS_DIR set to the per-function build output directory.
+# Cross-installs manylinux2014_x86_64/cp313 wheels directly via pip (PLAN.md §2.5) — no
+# Docker/`--use-container` required — and copies only the packages each function actually
+# imports, instead of `sam build`'s default "copy the whole CodeUri tree" behavior (which
+# would drag in web/, tests/, chaos/, docs/, uv.lock, etc.; `.samignore` is not reliably
+# honored by `sam build`'s CopySource step, so this Makefile builder replaces it).
+build-ApiFunction:
+	python3 -m pip install -r requirements.txt \
+		--platform manylinux2014_x86_64 --implementation cp --python-version 3.13 \
+		--abi cp313 --only-binary=:all: -t "$(ARTIFACTS_DIR)"
+	cp -r api "$(ARTIFACTS_DIR)/api"
+	cp -r agent "$(ARTIFACTS_DIR)/agent"
+	cp -r memory "$(ARTIFACTS_DIR)/memory"
+
+# agent/handler.py + agent/loop.py never import api/ — no need to ship it here.
+build-AgentFunction:
+	python3 -m pip install -r requirements.txt \
+		--platform manylinux2014_x86_64 --implementation cp --python-version 3.13 \
+		--abi cp313 --only-binary=:all: -t "$(ARTIFACTS_DIR)"
+	cp -r agent "$(ARTIFACTS_DIR)/agent"
+	cp -r memory "$(ARTIFACTS_DIR)/memory"

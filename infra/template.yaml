@@ -1,0 +1,420 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  DejaView — incident-response agent (CockroachDB x AWS hackathon). PLAN.md §2 AWS wiring:
+  api Lambda (Function URL) + agent Lambda (async, self-re-invoking), least-privilege IAM
+  (Bedrock invoke scoped to pinned model/inference-profile ARNs; CockroachDB access is
+  DSN/TLS-based, not IAM), S3+CloudFront static dashboard with OAC, and an AWS Budgets cost
+  alarm (SECURITY.md §6 deploy-gate checklist). Secrets (DATABASE_URL, API_KEY) are resolved
+  from SSM SecureString parameters via CloudFormation dynamic references at deploy time —
+  they are NEVER literals in this template. See DEPLOYMENT.md for the full runbook; this
+  template is prepared for review only, not auto-deployed (see repo guardrails).
+
+Parameters:
+  Stage:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, staging, prod]
+    Description: Deployment environment name; suffixes every resource/log-group name.
+
+  DatabaseUrlSsmParameterVersion:
+    Type: Number
+    Default: 1
+    Description: >
+      Version of the pre-created SecureString SSM parameter /dejaview/<stage>/database_url.
+      `resolve:ssm-secure` dynamic references REQUIRE an explicit version — CloudFormation
+      does not support "latest" for SecureString. Bump this (redeploy) after rotating the
+      secret. The parameter itself must already exist before `sam deploy` runs (DEPLOYMENT.md).
+
+  ApiKeySsmParameterVersion:
+    Type: Number
+    Default: 1
+    Description: Version of the pre-created SecureString SSM parameter /dejaview/<stage>/api_key.
+
+  ReservedConcurrencyApi:
+    Type: Number
+    Default: 5
+    Description: PLAN.md §10 R1 — bounds peak CockroachDB connections from the api Lambda.
+
+  ReservedConcurrencyAgent:
+    Type: Number
+    Default: 3
+    Description: PLAN.md §10 R1 — bounds peak CockroachDB connections from the agent Lambda.
+
+  DailyInvocationCeiling:
+    Type: Number
+    Default: 200
+    Description: SECURITY.md §9/F7 — per-API-key daily ingest ceiling (429 before any Bedrock spend).
+
+  MaxSteps:
+    Type: Number
+    Default: 8
+    Description: PLAN.md §4 — bounded Converse round-trips per agent-loop invocation.
+
+  BudgetLimitUsd:
+    Type: Number
+    Default: 10
+    Description: SECURITY.md §6 — AWS Budgets monthly cost alarm threshold (PLAN.md §9).
+
+  BudgetNotificationEmail:
+    Type: String
+    Default: henry.sebastien1982@gmail.com
+    Description: Email address that receives the AWS Budgets ACTUAL/FORECASTED alarm notifications.
+
+  CreateBudgetAlarm:
+    Type: String
+    Default: "true"
+    AllowedValues: ["true", "false"]
+    Description: Set to "false" to skip creating the AWS::Budgets::Budget resource (e.g. if an account-level budget already covers this).
+
+Conditions:
+  ShouldCreateBudget: !Equals [!Ref CreateBudgetAlarm, "true"]
+
+Globals:
+  Function:
+    Runtime: python3.13
+    Architectures: [x86_64] # PLAN.md §2.5: psycopg[binary] wheel built for manylinux2014_x86_64
+    MemorySize: 512
+    Tracing: Active
+    Environment:
+      Variables:
+        APP_NAME: dejaview
+        LOG_LEVEL: INFO
+        AWS_ACCOUNT_ID: !Ref AWS::AccountId # non-reserved, informational only
+
+Resources:
+  # ---------------------------------------------------------------------------------------
+  # api/ — ingest + read + human-action Lambda, fronted by a public Function URL (PLAN.md
+  # §2.4: Function URL chosen over API Gateway; auth + CORS are enforced IN CODE, not here).
+  # ---------------------------------------------------------------------------------------
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub dejaview-api-${Stage}
+      CodeUri: ../
+      Handler: api.app.lambda_handler
+      Description: DejaView ingest+read+action API (Lambda Function URL, PLAN.md §2.1)
+      Timeout: 30
+      ReservedConcurrentExecutions: !Ref ReservedConcurrencyApi
+      Role: !GetAtt ApiFunctionRole.Arn
+      FunctionUrlConfig:
+        AuthType: NONE # public by design (NFR-10); the app enforces x-api-key itself
+        InvokeMode: BUFFERED
+      Environment:
+        Variables:
+          # --- Secrets: resolved from SSM SecureString by CloudFormation at deploy time,
+          # never literals here. See DEPLOYMENT.md prerequisite: create the parameter first.
+          DATABASE_URL: !Sub "{{resolve:ssm-secure:/dejaview/${Stage}/database_url:${DatabaseUrlSsmParameterVersion}}}"
+          API_KEY: !Sub "{{resolve:ssm-secure:/dejaview/${Stage}/api_key:${ApiKeySsmParameterVersion}}}"
+          # --- Non-secret config (api/config.py) ---
+          DAILY_INVOCATION_CEILING: !Ref DailyInvocationCeiling
+          # Locked to the CloudFront origin (SECURITY.md F4 — never "*" in production).
+          # Resolved from the CloudFront resource in THIS template, so no manual two-step
+          # redeploy is needed even though the domain isn't known until deploy time.
+          CORS_ALLOWED_ORIGIN: !Sub "https://${CloudFrontDistribution.DomainName}"
+          AGENT_FUNCTION_NAME: !Ref AgentFunction
+    Metadata:
+      # Custom Makefile builder (Makefile `build-ApiFunction` target at repo root) — see
+      # that target's comment for why this replaces the default python3.13 auto-builder.
+      BuildMethod: makefile
+
+  ApiFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub dejaview-api-role-${Stage}
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole # CloudWatch Logs write only
+      Policies:
+        - PolicyName: dejaview-api-ssm-read
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadSecretsOnly
+                Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/dejaview/${Stage}/*"
+                # No ssm:PutParameter/DeleteParameter — PLAN.md §9/SECURITY.md §6 deploy-gate.
+                # NOTE: current api/config.py reads secrets from process env vars (populated
+                # by the SSM dynamic references above at deploy time), not via a runtime
+                # ssm.get_parameter() call — this grant is forward-compatible with PLAN.md's
+                # documented "reads secret at cold start" design and costs nothing extra to
+                # include; see DEPLOYMENT.md "Known gaps" for the exact distinction.
+        - PolicyName: dejaview-api-invoke-agent
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: InvokeAgentFunctionOnly
+                Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt AgentFunction.Arn # single named function ARN, no wildcard
+
+  # ---------------------------------------------------------------------------------------
+  # agent/ — step-checkpointed Bedrock Converse tool-use loop (PLAN.md §4). Async-invoked by
+  # the api Lambda and by ITSELF (self-re-invoke continuation, FR-7) — never public.
+  # ---------------------------------------------------------------------------------------
+  AgentFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub dejaview-agent-${Stage} # fixed name: lets AgentFunctionRole grant
+      # self-invoke on a known ARN without a role<->function circular dependency (see below).
+      CodeUri: ../
+      Handler: agent.handler.lambda_handler
+      Description: DejaView agent loop (async-invoked only; self-re-invokes to continue past MAX_STEPS/timeout — PLAN.md §4.2)
+      Timeout: 900 # full 15-minute Lambda cap; loop checkpoints + self-continues before this (SAFETY_MARGIN_SECONDS)
+      ReservedConcurrentExecutions: !Ref ReservedConcurrencyAgent
+      Role: !GetAtt AgentFunctionRole.Arn
+      Environment:
+        Variables:
+          DATABASE_URL: !Sub "{{resolve:ssm-secure:/dejaview/${Stage}/database_url:${DatabaseUrlSsmParameterVersion}}}"
+          # --- Bedrock model IDs, verified+pinned per PLAN.md §11 (the `us.` cross-region
+          # inference-profile prefix is REQUIRED for both Anthropic models) ---
+          BEDROCK_MODEL_ID: us.anthropic.claude-sonnet-4-6
+          BEDROCK_HAIKU_MODEL_ID: us.anthropic.claude-haiku-4-5-20251001-v1:0
+          BEDROCK_EMBED_MODEL_ID: amazon.titan-embed-text-v2:0
+          MAX_STEPS: !Ref MaxSteps
+          LEASE_DURATION_SECONDS: "90"
+          BEDROCK_MAX_TOKENS: "1024"
+          BEDROCK_TEMPERATURE: "0"
+          DEFAULT_RECALL_TOP_K: "5"
+          SIMILARITY_THRESHOLD: "0.75"
+          AGENT_SAFETY_MARGIN_SECONDS: "10"
+          # NOTE: AWS_REGION is deliberately NOT set here — it's a Lambda-reserved env var
+          # name (CloudFormation rejects it in Environment.Variables) that Lambda populates
+          # automatically with the function's actual region; agent/config.py's
+          # `os.environ.get("AWS_REGION", "us-east-1")` picks it up transparently.
+    Metadata:
+      # Custom Makefile builder (Makefile `build-AgentFunction` target at repo root) — same
+      # rationale as ApiFunction: only ships agent/ + memory/, no web/tests/chaos/docs.
+      BuildMethod: makefile
+
+  AgentFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub dejaview-agent-role-${Stage}
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: dejaview-agent-ssm-read
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadSecretsOnly
+                Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/dejaview/${Stage}/*"
+        - PolicyName: dejaview-agent-bedrock-invoke
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # Least privilege (PLAN.md §2.4): the exact pinned model + `us.`
+              # inference-profile ARNs only — no `bedrock:*`, no `foundation-model/*`
+              # wildcard. Cross-region inference profiles for the `us.` prefix can route to
+              # any of us-east-1/us-east-2/us-west-2, so the underlying foundation-model
+              # resource is allow-listed in all three (each still named explicitly, no
+              # region wildcard) per AWS's documented cross-region-inference IAM pattern.
+              - Sid: InvokeSonnetAndHaikuInferenceProfiles
+                Effect: Allow
+                Action: bedrock:InvokeModel
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/us.anthropic.claude-sonnet-4-6"
+                  - !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}:${AWS::AccountId}:inference-profile/us.anthropic.claude-haiku-4-5-20251001-v1:0"
+              - Sid: InvokeSonnetAndHaikuUnderlyingFoundationModels
+                Effect: Allow
+                Action: bedrock:InvokeModel
+                Resource:
+                  - !Sub "arn:${AWS::Partition}:bedrock:us-east-1::foundation-model/anthropic.claude-sonnet-4-6"
+                  - !Sub "arn:${AWS::Partition}:bedrock:us-east-2::foundation-model/anthropic.claude-sonnet-4-6"
+                  - !Sub "arn:${AWS::Partition}:bedrock:us-west-2::foundation-model/anthropic.claude-sonnet-4-6"
+                  - !Sub "arn:${AWS::Partition}:bedrock:us-east-1::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0"
+                  - !Sub "arn:${AWS::Partition}:bedrock:us-east-2::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0"
+                  - !Sub "arn:${AWS::Partition}:bedrock:us-west-2::foundation-model/anthropic.claude-haiku-4-5-20251001-v1:0"
+              - Sid: InvokeTitanEmbedDirect
+                Effect: Allow
+                Action: bedrock:InvokeModel
+                Resource: !Sub "arn:${AWS::Partition}:bedrock:${AWS::Region}::foundation-model/amazon.titan-embed-text-v2:0"
+        - PolicyName: dejaview-agent-self-invoke
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # Self-re-invoke continuation (PLAN.md §4.2/§4.3, FR-7). Built from the fixed
+              # FunctionName above rather than !GetAtt AgentFunction.Arn — the latter would
+              # create a Role<->Function circular CloudFormation dependency (the function's
+              # Role property depends on this role; this statement would depend back on the
+              # function). The ARN is otherwise identical, just constructed instead of
+              # referenced, and is still a single named resource — no wildcard.
+              - Sid: SelfInvokeContinuationOnly
+                Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:dejaview-agent-${Stage}"
+
+  # ---------------------------------------------------------------------------------------
+  # web/ — static React dashboard (PLAN.md §2.4: S3 + CloudFront, OAC-restricted bucket, no
+  # public bucket). Deployed by a separate `aws s3 sync` + `CreateInvalidation` step
+  # (DEPLOYMENT.md) AFTER the api Lambda's Function URL is known — see the ordering note
+  # there; SAM's asset-packaging model doesn't fit a Vite build-time env-var bake well, so
+  # this is intentionally a thin scripted step rather than a SAM `Content`/`Auto` deploy.
+  # ---------------------------------------------------------------------------------------
+  WebBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain # avoid an accidental `sam delete` wiping the built dashboard
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "dejaview-web-${Stage}-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      VersioningConfiguration: { Status: Enabled } # cheap rollback to the previous dashboard build
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced # disables ACLs entirely; OAC + bucket policy only
+
+  WebBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref WebBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowCloudFrontServicePrincipalReadOnly
+            Effect: Allow
+            Principal: { Service: cloudfront.amazonaws.com }
+            Action: s3:GetObject
+            Resource: !Sub "${WebBucket.Arn}/*"
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${CloudFrontDistribution.Id}"
+
+  WebOriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub dejaview-web-oac-${Stage}
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  WebSecurityHeadersPolicy:
+    Type: AWS::CloudFront::ResponseHeadersPolicy
+    Properties:
+      ResponseHeadersPolicyConfig:
+        Name: !Sub dejaview-web-security-headers-${Stage}
+        SecurityHeadersConfig:
+          StrictTransportSecurity:
+            AccessControlMaxAgeSec: 31536000
+            IncludeSubdomains: true
+            Preload: true
+            Override: true
+          ContentTypeOptions: { Override: true }
+          FrameOptions: { FrameOption: DENY, Override: true }
+          ReferrerPolicy: { ReferrerPolicy: strict-origin-when-cross-origin, Override: true }
+          # A locked-down CSP for the SPA (SECURITY.md §6 deploy-gate): no inline script
+          # execution, connects only to self + the api Function URL host (wildcarded to
+          # *.lambda-url.<region>.on.aws since the exact URL is only known post-deploy).
+          ContentSecurityPolicy:
+            ContentSecurityPolicy: !Sub "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self' https://*.lambda-url.${AWS::Region}.on.aws; frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
+            Override: true
+
+  CloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Comment: !Sub DejaView dashboard (${Stage})
+        Enabled: true
+        DefaultRootObject: index.html
+        HttpVersion: http2and3
+        PriceClass: PriceClass_100 # demo scope: NA/EU edge locations only, keeps cost minimal
+        Origins:
+          - Id: WebBucketOrigin
+            DomainName: !GetAtt WebBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt WebOriginAccessControl.Id
+            S3OriginConfig: { OriginAccessIdentity: "" } # required-empty when using OAC (not legacy OAI)
+        DefaultCacheBehavior:
+          TargetOriginId: WebBucketOrigin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6 # AWS-managed "CachingOptimized"
+          ResponseHeadersPolicyId: !Ref WebSecurityHeadersPolicy
+        # SPA client-side routing (react-router-dom BrowserRouter, web/src/App.tsx) — a
+        # deep link to /incidents/<id> is not a real S3 key, so S3 returns 403 (private
+        # bucket) / 404; rewrite both to index.html with 200 so the SPA router takes over.
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+            ErrorCachingMinTTL: 10
+          - ErrorCode: 404
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+            ErrorCachingMinTTL: 10
+        ViewerCertificate:
+          CloudFrontDefaultCertificate: true # default *.cloudfront.net cert; no custom domain in scope
+
+  # ---------------------------------------------------------------------------------------
+  # Cost guardrail (PLAN.md §9/SECURITY.md §6 deploy-gate): AWS Budgets alarm at a low
+  # threshold, notifying the operator by email on actual AND forecasted overspend.
+  # ---------------------------------------------------------------------------------------
+  CostBudgetAlarm:
+    Type: AWS::Budgets::Budget
+    Condition: ShouldCreateBudget
+    Properties:
+      Budget:
+        BudgetName: !Sub dejaview-${Stage}-cost-guardrail
+        BudgetType: COST
+        TimeUnit: MONTHLY
+        BudgetLimit:
+          Amount: !Ref BudgetLimitUsd
+          Unit: USD
+      NotificationsWithSubscribers:
+        - Notification:
+            NotificationType: ACTUAL
+            ComparisonOperator: GREATER_THAN
+            Threshold: 80
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref BudgetNotificationEmail }
+        - Notification:
+            NotificationType: FORECASTED
+            ComparisonOperator: GREATER_THAN
+            Threshold: 100
+            ThresholdType: PERCENTAGE
+          Subscribers:
+            - { SubscriptionType: EMAIL, Address: !Ref BudgetNotificationEmail }
+
+Outputs:
+  ApiFunctionUrl:
+    Description: Public HTTPS endpoint for the ingest+read+action API (PLAN.md §2.1). Feed this into VITE_API_BASE_URL before building web/.
+    # SAM auto-creates an `AWS::Lambda::Url` resource named "<FunctionLogicalId>Url" for any
+    # AWS::Serverless::Function with a FunctionUrlConfig — the URL is on THAT resource, not
+    # on ApiFunction itself.
+    Value: !GetAtt ApiFunctionUrl.FunctionUrl
+  AgentFunctionArn:
+    Description: Agent-loop Lambda ARN (async-invoked only; not public).
+    Value: !GetAtt AgentFunction.Arn
+  WebBucketName:
+    Description: S3 bucket for the built dashboard; target of `aws s3 sync web/dist s3://<this>`.
+    Value: !Ref WebBucket
+  CloudFrontDomainName:
+    Description: Public dashboard URL (https://<this>) — the "public demo URL" (SC-4).
+    Value: !GetAtt CloudFrontDistribution.DomainName
+  CloudFrontDistributionId:
+    Description: Target of `aws cloudfront create-invalidation` after each web redeploy.
+    Value: !Ref CloudFrontDistribution
