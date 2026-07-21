@@ -26,6 +26,19 @@ logger = get_logger(__name__)
 _APP_NAME = os.environ.get("APP_NAME", "dejaview")
 _DEFAULT_DSN_ENV_VAR = "DATABASE_URL"
 
+#: docs/COCKROACHDB_REVIEW.md §3 (MEDIUM): every connection gets a bounded `statement_timeout`
+#: and `idle_in_transaction_session_timeout` so an abandoned/hung statement or a transaction
+#: left open by a Lambda killed mid-`run_in_txn` can't hold row locks indefinitely — defense
+#: in depth alongside (not a replacement for) the run lease's own `locked_until` expiry
+#: (`memory/run_store.py`, `DEFAULT_LEASE_SECONDS = 90`). Both are overridable via env vars,
+#: sized comfortably inside a Lambda invocation's own timeout budget by default; call sites
+#: that legitimately need more headroom (deliberately slow/interactive work) should raise
+#: these via the env vars rather than disabling the feature.
+_STATEMENT_TIMEOUT_ENV_VAR = "STATEMENT_TIMEOUT_MS"
+_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_ENV_VAR = "IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS"
+_DEFAULT_STATEMENT_TIMEOUT_MS = "10000"
+_DEFAULT_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS = "5000"
+
 #: Hosts allowed to skip certificate-verified TLS (local single-node dev clusters only,
 #: PLAN.md §2.5 / SECURITY.md F1).
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
@@ -79,6 +92,26 @@ def _assert_tls_enforced(dsn: str) -> None:
         )
 
 
+def _session_timeout_options() -> str:
+    """Build the libpq ``options`` startup string setting both session timeouts (§3).
+
+    Passed via the connection's ``options`` startup parameter (`-c name=value`, applied by
+    the server before the connection is handed back) rather than a follow-up ``SET``
+    statement, so the timeouts are in effect from the very first query — including the
+    liveness check and the first `run_in_txn` call — with no extra round trip and no
+    implicit-transaction bookkeeping on a freshly opened connection.
+    """
+    statement_timeout_ms = os.environ.get(_STATEMENT_TIMEOUT_ENV_VAR, _DEFAULT_STATEMENT_TIMEOUT_MS)
+    idle_timeout_ms = os.environ.get(
+        _IDLE_IN_TRANSACTION_SESSION_TIMEOUT_ENV_VAR,
+        _DEFAULT_IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS,
+    )
+    return (
+        f"-c statement_timeout={statement_timeout_ms} "
+        f"-c idle_in_transaction_session_timeout={idle_timeout_ms}"
+    )
+
+
 def connect(dsn: str | None = None, *, autocommit: bool = False) -> psycopg.Connection:
     """Open a new CockroachDB connection.
 
@@ -90,14 +123,22 @@ def connect(dsn: str | None = None, *, autocommit: bool = False) -> psycopg.Conn
 
     Returns:
         An open, TLS-negotiated (per the DSN's ``sslmode``) psycopg connection tagged with
-        ``application_name`` for visibility in the CockroachDB console.
+        ``application_name`` for visibility in the CockroachDB console, with
+        ``statement_timeout``/``idle_in_transaction_session_timeout`` set per
+        `_session_timeout_options` (§3; override via `STATEMENT_TIMEOUT_MS` /
+        `IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS`).
 
     Raises:
         InsecureConnectionError: a non-local DSN doesn't request verified TLS (F1).
     """
     resolved_dsn = dsn or _dsn_from_env()
     _assert_tls_enforced(resolved_dsn)
-    return psycopg.connect(resolved_dsn, autocommit=autocommit, application_name=_APP_NAME)
+    return psycopg.connect(
+        resolved_dsn,
+        autocommit=autocommit,
+        application_name=_APP_NAME,
+        options=_session_timeout_options(),
+    )
 
 
 class ConnectionManager:

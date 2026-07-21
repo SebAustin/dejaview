@@ -9,9 +9,51 @@ from __future__ import annotations
 
 import pytest
 
-from memory.connection import ConnectionManager
+from memory.connection import ConnectionManager, connect
 
 pytestmark = pytest.mark.integration
+
+
+def test_connect_sets_statement_and_idle_in_transaction_timeouts(crdb_dsn: str) -> None:
+    """docs/COCKROACHDB_REVIEW.md §3: every connection carries a bounded statement_timeout
+    and idle_in_transaction_session_timeout so an abandoned session can't hold row locks
+    indefinitely — verify the session GUCs actually took effect, not just that connect()
+    didn't raise.
+    """
+    conn = connect(dsn=crdb_dsn)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SHOW statement_timeout")
+            (statement_timeout,) = cur.fetchone()
+            cur.execute("SHOW idle_in_transaction_session_timeout")
+            (idle_timeout,) = cur.fetchone()
+        conn.rollback()
+
+        assert statement_timeout == "10000"
+        assert idle_timeout == "5000"
+    finally:
+        conn.close()
+
+
+def test_connect_honors_env_var_overrides_for_session_timeouts(
+    crdb_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("STATEMENT_TIMEOUT_MS", "30000")
+    monkeypatch.setenv("IDLE_IN_TRANSACTION_SESSION_TIMEOUT_MS", "15000")
+
+    conn = connect(dsn=crdb_dsn)
+    try:
+        with conn.cursor() as cur:
+            cur.execute("SHOW statement_timeout")
+            (statement_timeout,) = cur.fetchone()
+            cur.execute("SHOW idle_in_transaction_session_timeout")
+            (idle_timeout,) = cur.fetchone()
+        conn.rollback()
+
+        assert statement_timeout == "30000"
+        assert idle_timeout == "15000"
+    finally:
+        conn.close()
 
 
 def test_manager_opens_and_reuses_a_real_connection(
