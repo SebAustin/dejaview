@@ -37,7 +37,8 @@ SELECT
     m.source_incident_id,
     m.content,
     m.metadata,
-    1 - (m.embedding <=> %(query_vec)s::VECTOR(1024)) AS similarity
+    1 - (m.embedding <=> %(query_vec)s::VECTOR(1024)) AS similarity,
+    m.created_at
 FROM dejaview.memories AS m
 ORDER BY m.embedding <=> %(query_vec)s::VECTOR(1024)
 LIMIT %(top_k)s
@@ -65,7 +66,7 @@ def vector_to_literal(embedding: Sequence[float]) -> str:
 
 
 def _row_to_match(row: tuple[Any, ...]) -> MemoryMatch:
-    (id_, kind, source_incident_id, content, metadata, similarity) = row
+    (id_, kind, source_incident_id, content, metadata, similarity, created_at) = row
     return MemoryMatch(
         id=id_,
         kind=kind,
@@ -73,6 +74,7 @@ def _row_to_match(row: tuple[Any, ...]) -> MemoryMatch:
         content=content,
         metadata=metadata or {},
         similarity=float(similarity),
+        created_at=created_at,
     )
 
 

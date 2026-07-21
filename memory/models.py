@@ -52,6 +52,7 @@ class MemoryMatch:
     content: str
     metadata: dict[str, Any]
     similarity: float
+    created_at: datetime
 
 
 @dataclass(frozen=True, slots=True)

@@ -37,11 +37,11 @@ def handle_list_incidents(
     return {"status_code": 200, "body": to_jsonable({"incidents": list(incidents)})}
 
 
-def _extract_memory_matches(steps: list[Any]) -> list[dict[str, Any]]:
-    """Flatten the most recent `search_memory` tool call's matches (FR-9's "recalled
+def _latest_search_memory_result(steps: list[Any]) -> dict[str, Any] | None:
+    """Return the most recent `search_memory` tool call's raw result dict (FR-9's "recalled
     memories" panel) out of the step checkpoints — `search_memory` is a pure read
     (PLAN.md §4.1), so its results only ever live in `agent_run_steps.tool_result`, not in
-    `incident_events`.
+    `incident_events`. `None` when no run has called `search_memory` yet.
     """
     for step in reversed(steps):
         tool_names = (step.tool_name or "").split(",")
@@ -50,8 +50,25 @@ def _extract_memory_matches(steps: list[Any]) -> list[dict[str, Any]]:
         index = tool_names.index("search_memory")
         results = step.tool_result if isinstance(step.tool_result, list) else [step.tool_result]
         if index < len(results) and isinstance(results[index], dict):
-            return results[index].get("matches", [])
-    return []
+            return results[index]
+    return None
+
+
+def _extract_memory_matches(steps: list[Any]) -> list[dict[str, Any]]:
+    """The recalled-memory matches from the most recent `search_memory` call, or `[]`."""
+    result = _latest_search_memory_result(steps)
+    return result.get("matches", []) if result else []
+
+
+def _extract_recall_latency_ms(steps: list[Any]) -> float | None:
+    """Wall-clock milliseconds the most recent `search_memory` recall took (bug fix: this
+    used to be hardcoded `None`, which left the dashboard's "Recalled Memories" panel stuck
+    in its skeleton state forever — `agent/tools.py::_search_memory` now times the recall
+    and persists it in the same tool-result payload `_extract_memory_matches` already reads).
+    `None` when no run has called `search_memory` yet (never recalled, not "recalled in 0ms").
+    """
+    result = _latest_search_memory_result(steps)
+    return result.get("recall_latency_ms") if result else None
 
 
 def _extract_diagnosis(events: list[Any]) -> dict[str, Any] | None:
@@ -83,9 +100,9 @@ def build_incident_detail(conn: psycopg.Connection, incident_id: UUID) -> dict[s
     """Assemble the full FR-9 detail view for one incident, or `None` if it doesn't exist.
 
     Superset of the frontend's inferred `IncidentDetailResponse` (`memory_matches`,
-    `diagnosis`, `agent_run`) plus additional fields (`resolutions`, `agent_run_steps`,
-    `recall_latency_ms` reserved for future timing instrumentation) that aren't in that
-    speculative type but are useful/harmless for any caller that reads by field name.
+    `diagnosis`, `agent_run`, `recall_latency_ms`) plus additional fields (`resolutions`,
+    `agent_run_steps`) that aren't in that speculative type but are useful/harmless for any
+    caller that reads by field name.
     """
     incident = incident_store.get_incident(conn, incident_id)
     if incident is None:
@@ -104,7 +121,7 @@ def build_incident_detail(conn: psycopg.Connection, incident_id: UUID) -> dict[s
         "agent_run_steps": steps,
         "memory_matches": _extract_memory_matches(steps),
         "diagnosis": _extract_diagnosis(events),
-        "recall_latency_ms": None,
+        "recall_latency_ms": _extract_recall_latency_ms(steps),
     }
 
 

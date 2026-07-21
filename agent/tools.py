@@ -11,6 +11,7 @@ the whole step is durable or none of it is.
 
 from __future__ import annotations
 
+import time
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
@@ -194,7 +195,17 @@ def _search_memory(conn, llm_client, tool_input: dict[str, Any], similarity_thre
     query_text = tool_input["query_text"]
     top_k = int(tool_input.get("top_k") or 5)
     embedding = llm_client.embed(query_text)
+
+    # Wall-clock timer around the vector-recall call ONLY (not the embed call) — this is
+    # the number the "Recalled Memories" panel surfaces as the recall latency chip
+    # (web/src/components/incident-detail/MemoryPanel.tsx). Persisted into the same
+    # `agent_run_steps.tool_result` JSONB payload `search_memory` already writes, so
+    # `api/incidents.py::build_incident_detail` can read it back per-run without a new
+    # column or migration.
+    recall_started_at = time.perf_counter()
     matches = vector_store.recall(conn, query_embedding=embedding, top_k=top_k)
+    recall_latency_ms = round((time.perf_counter() - recall_started_at) * 1000, 3)
+
     matches_json = [
         {
             "id": str(m.id),
@@ -203,6 +214,9 @@ def _search_memory(conn, llm_client, tool_input: dict[str, Any], similarity_thre
             "content": m.content,
             "metadata": m.metadata,
             "similarity": round(m.similarity, 6),
+            # ISO string, not a `datetime` — this dict is persisted verbatim via
+            # `psycopg.types.json.Jsonb`, which does not know how to encode `datetime`.
+            "created_at": m.created_at.isoformat(),
         }
         for m in matches
     ]
@@ -210,6 +224,7 @@ def _search_memory(conn, llm_client, tool_input: dict[str, Any], similarity_thre
         "matches": matches_json,
         "threshold": similarity_threshold,
         "any_above_threshold": any(m.similarity >= similarity_threshold for m in matches),
+        "recall_latency_ms": recall_latency_ms,
     }
     return result, WriteDescriptor(kind="none")
 

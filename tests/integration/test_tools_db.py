@@ -40,6 +40,12 @@ def test_search_memory_returns_matches_with_similarity_and_threshold_flag(
     assert "matches" in result
     assert "threshold" in result and result["threshold"] == 0.75
     assert "any_above_threshold" in result
+    # recall_latency_ms bug fix: a real wall-clock measurement of the vector_store.recall
+    # call, persisted into the same tool_result the dashboard's memory panel reads.
+    assert isinstance(result["recall_latency_ms"], int | float)
+    assert result["recall_latency_ms"] > 0
+    for match in result["matches"]:
+        assert match["created_at"]  # required on the frontend's MemoryMatch type
 
 
 def test_search_memory_defaults_top_k_when_omitted(db_conn: psycopg.Connection) -> None:

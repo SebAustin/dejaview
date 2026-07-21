@@ -7,9 +7,12 @@ import json
 import psycopg
 import pytest
 
+from agent.fake_client import FakeLLMClient, end_turn, tool_use_turn
+from agent.loop import run_agent_loop
 from api.agent_invoker import RecordingAgentInvoker
 from api.router import route
-from memory import incident_store
+from memory import incident_store, run_store, vector_store
+from tests.helpers import unit_vector
 
 pytestmark = pytest.mark.integration
 
@@ -125,3 +128,58 @@ def test_recorded_agent_invoker_is_unused_by_read_endpoints() -> None:
     reads must never trigger Bedrock work)."""
     invoker = RecordingAgentInvoker()
     assert invoker.invoked_run_ids == []
+
+
+# --- recall_latency_ms bug fix (was hardcoded `None`, stuck the dashboard's "Recalled ---
+# --- Memories" panel in its skeleton state forever — see api/incidents.py) --------------
+
+
+def test_recall_latency_ms_is_null_before_any_run_exists(db_conn: psycopg.Connection) -> None:
+    incident = incident_store.create_incident(
+        db_conn, service="api", severity="sev1", title="t", description="d"
+    )
+
+    response = route(
+        _get(f"/incidents/{incident.id}"), conn=db_conn, agent_invoker=None, llm_client=None
+    )
+
+    body = json.loads(response["body"])
+    assert body["recall_latency_ms"] is None
+    assert body["memory_matches"] == []
+
+
+def test_recall_latency_ms_is_a_positive_number_after_a_run_calls_search_memory(
+    db_conn: psycopg.Connection,
+) -> None:
+    vector_store.insert_memory(
+        db_conn,
+        kind="episodic",
+        content="a past connection pool exhaustion incident",
+        embedding=unit_vector(seed=7),
+    )
+    incident = incident_store.create_incident(
+        db_conn,
+        service="checkout-api",
+        severity="sev2",
+        title="DB pool exhausted",
+        description="connections maxed out",
+    )
+    run = run_store.create_run(db_conn, incident_id=incident.id)
+    llm = FakeLLMClient(
+        [
+            tool_use_turn([("search_memory", {"query_text": "connections maxed out"})]),
+            end_turn("first time we've seen this exact combination"),
+        ]
+    )
+    run_agent_loop(db_conn, run.id, llm_client=llm, holder="h1")
+
+    response = route(
+        _get(f"/incidents/{incident.id}"), conn=db_conn, agent_invoker=None, llm_client=None
+    )
+
+    body = json.loads(response["body"])
+    assert isinstance(body["recall_latency_ms"], int | float)
+    assert body["recall_latency_ms"] > 0
+    assert body["memory_matches"]  # the seeded memory above was recalled
+    for match in body["memory_matches"]:
+        assert match["created_at"]  # required on the frontend's MemoryMatch type
