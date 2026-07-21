@@ -33,6 +33,25 @@ class ValidationError(ValueError):
     """Raised when agent-run input fails app-layer validation before hitting SQL."""
 
 
+class LeaseLostError(RuntimeError):
+    """Raised by `advance_step_cur` when `holder` no longer holds an unexpired lease on
+    `run_id` at the moment the step tries to commit (docs/COCKROACHDB_REVIEW.md §5 — the
+    lease-fencing gap: two containers racing a lease-expiry window could otherwise both
+    commit conflicting state for the same step).
+
+    The caller must treat this as "abandon this step, don't advance" — since it's raised
+    from inside `agent/persist.py::persist_step`'s `run_in_txn` body, the whole transaction
+    (checkpoint row, events, state change) is rolled back, so nothing from this step becomes
+    durable. `agent/loop.py` catches this and returns `LoopOutcome(status="lease_lost")`,
+    the same signal already used when `renew_lease` fails mid-loop.
+    """
+
+    def __init__(self, run_id: UUID, holder: str) -> None:
+        super().__init__(f"agent run {run_id}: lease no longer held by {holder!r}")
+        self.run_id = run_id
+        self.holder = holder
+
+
 def _row_to_run(row: tuple[Any, ...]) -> AgentRun:
     (id_, incident_id, status, step_index, locked_by, locked_until, created_at, updated_at) = row
     return AgentRun(
@@ -199,38 +218,55 @@ def advance_step_cur(
     *,
     step_index: int,
     status: str | None = None,
+    holder: str | None = None,
 ) -> AgentRun:
     """Cursor-level `step_index`/`status` bump, no commit — composable inside a
     caller-managed transaction. Used directly by `agent/persist.py::persist_step` so the
     run's progress commits atomically together with its checkpoint and event writes
     (PLAN.md §4.1). Standalone callers should use `advance_step` instead.
 
+    Args:
+        cur: An open cursor inside a caller-managed transaction.
+        run_id: The agent run to advance.
+        step_index: The new `step_index` to write.
+        status: The new `status`, or `None` to leave it unchanged.
+        holder: When given, fences the write to the caller's own lease — the `UPDATE`'s
+            `WHERE` clause additionally requires `locked_by = holder AND locked_until >
+            now()`, evaluated in the SAME transaction that commits the step
+            (docs/COCKROACHDB_REVIEW.md §5). This turns the write into a genuine
+            compare-and-swap on lease ownership: a lease that expired and was reclaimed by
+            another holder mid-step makes this UPDATE affect zero rows instead of silently
+            overwriting `step_index`/`status` with a stale view. `None` (the default)
+            preserves the unfenced write for standalone callers that don't hold/track a
+            lease at all.
+
     Raises:
-        ValidationError: `status` is not None and not one of `VALID_STATUSES`, or the run
-            doesn't exist.
+        ValidationError: `status` is not None and not one of `VALID_STATUSES`, or (when
+            `holder` is `None`) the run doesn't exist.
+        LeaseLostError: `holder` is given and no longer holds an unexpired lease on `run_id`.
     """
     if status is not None and status not in VALID_STATUSES:
         raise ValidationError(f"status must be one of {sorted(VALID_STATUSES)}, got {status!r}")
+
     if status is None:
-        cur.execute(
-            f"""
-            UPDATE dejaview.agent_runs SET step_index = %s, updated_at = now()
-            WHERE id = %s
-            RETURNING {_SELECT_COLUMNS}
-            """,
-            (step_index, run_id),
-        )
+        sql = "UPDATE dejaview.agent_runs SET step_index = %s, updated_at = now() WHERE id = %s"
+        params: tuple[object, ...] = (step_index, run_id)
     else:
-        cur.execute(
-            f"""
-            UPDATE dejaview.agent_runs SET step_index = %s, status = %s, updated_at = now()
-            WHERE id = %s
-            RETURNING {_SELECT_COLUMNS}
-            """,
-            (step_index, status, run_id),
+        sql = (
+            "UPDATE dejaview.agent_runs SET step_index = %s, status = %s, updated_at = now() "
+            "WHERE id = %s"
         )
+        params = (step_index, status, run_id)
+
+    if holder is not None:
+        sql += " AND locked_by = %s AND locked_until > now()"
+        params = (*params, holder)
+
+    cur.execute(f"{sql} RETURNING {_SELECT_COLUMNS}", params)
     row = cur.fetchone()
     if row is None:
+        if holder is not None:
+            raise LeaseLostError(run_id, holder)
         raise ValidationError(f"agent run {run_id} does not exist")
     return _row_to_run(row)
 
@@ -241,14 +277,19 @@ def advance_step(
     *,
     step_index: int,
     status: str | None = None,
+    holder: str | None = None,
     max_retries: int | None = None,
 ) -> AgentRun:
     """Bump `agent_runs.step_index` (and optionally `status`) after a step commits, in its
     own transaction.
 
+    Args:
+        holder: See `advance_step_cur` — when given, fences the write to this lease holder.
+
     Raises:
-        ValidationError: `status` is not None and not one of `VALID_STATUSES`, or the run
-            doesn't exist.
+        ValidationError: `status` is not None and not one of `VALID_STATUSES`, or (when
+            `holder` is `None`) the run doesn't exist.
+        LeaseLostError: `holder` is given and no longer holds an unexpired lease on `run_id`.
     """
     # Fail fast, before touching the connection (NFR-3) — advance_step_cur re-checks this
     # too since it's also called directly by agent/persist.py without this pre-check.
@@ -258,7 +299,9 @@ def advance_step(
     kwargs = {} if max_retries is None else {"max_retries": max_retries}
     return run_in_txn(
         conn,
-        lambda cur: advance_step_cur(cur, run_id, step_index=step_index, status=status),
+        lambda cur: advance_step_cur(
+            cur, run_id, step_index=step_index, status=status, holder=holder
+        ),
         **kwargs,
     )
 
@@ -266,6 +309,7 @@ def advance_step(
 __all__ = [
     "DEFAULT_LEASE_SECONDS",
     "VALID_STATUSES",
+    "LeaseLostError",
     "ValidationError",
     "advance_step",
     "advance_step_cur",

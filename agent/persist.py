@@ -39,6 +39,7 @@ def persist_step(
     run_id: UUID,
     incident_id: UUID,
     step_index: int,
+    holder: str,
     model_input: dict[str, Any],
     model_output: dict[str, Any],
     tool_name: str | None,
@@ -54,6 +55,12 @@ def persist_step(
         run_id: The agent run this step belongs to.
         incident_id: The incident under triage.
         step_index: This step's index (the PK component that makes replay idempotent).
+        holder: The lease holder identity committing this step (e.g. the Lambda request id
+            that called `run_store.claim_lease`). Threaded into `advance_step_cur`'s final
+            `UPDATE` so the run's `step_index`/`status` advance is fenced to the SAME lease
+            ownership check, inside the SAME transaction that commits the checkpoint
+            (docs/COCKROACHDB_REVIEW.md §5) — closes the race where a lease expires and is
+            reclaimed by another container mid-step, letting both eventually commit.
         model_input: What was sent to Converse this turn (persisted verbatim for audit +
             deterministic message-rebuild on resume).
         model_output: The raw Converse response content blocks for this turn.
@@ -69,6 +76,12 @@ def persist_step(
         A `PersistedStep` reflecting what was actually written (idempotent replay of an
         already-committed step yields `step=None` and no new events, but still returns the
         current `run` row).
+
+    Raises:
+        run_store.LeaseLostError: `holder` no longer holds an unexpired lease on `run_id` at
+            commit time — the whole transaction is rolled back, so nothing from this step
+            becomes durable; the caller (`agent/loop.py`) must abandon the step rather than
+            treat it as completed.
     """
 
     def _txn(cur: psycopg.Cursor) -> PersistedStep:
@@ -97,7 +110,9 @@ def persist_step(
                     applied_events.append(event)
             elif descriptor.kind == "state_change":
                 update_incident_state_cur(cur, incident_id, descriptor.target_state)
-        updated_run = advance_step_cur(cur, run_id, step_index=step_index + 1, status=next_status)
+        updated_run = advance_step_cur(
+            cur, run_id, step_index=step_index + 1, status=next_status, holder=holder
+        )
         return PersistedStep(step=step, events=applied_events, run=updated_run)
 
     return run_in_txn(conn, _txn)

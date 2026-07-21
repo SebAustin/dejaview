@@ -44,6 +44,10 @@ class LoopOutcome:
     """What happened during one `run_agent_loop` invocation."""
 
     status: str  # lease_not_acquired | already_terminal | finalized | continued | lease_lost
+    # "lease_lost" covers two distinct detections of the same underlying condition
+    # (docs/COCKROACHDB_REVIEW.md §5): `renew_lease` returning False *before* a step starts,
+    # and `persist.LeaseLostError` raised by the fenced `advance_step_cur` UPDATE *while*
+    # committing a step whose lease expired mid-flight (e.g. during a slow Bedrock call).
     run: AgentRun | None = None
     final_incident_state: str | None = None
 
@@ -155,19 +159,28 @@ def run_agent_loop(
                 event_type="agent_message",
                 payload={"kind": "final_text", "text": resp.text},
             )
-            persisted = persist_step(
-                conn,
-                run_id=run_id,
-                incident_id=incident.id,
-                step_index=step_index,
-                model_input=model_input,
-                model_output=model_output,
-                tool_name=None,
-                tool_input=None,
-                tool_result=None,
-                descriptors=[descriptor],
-                next_status="completed",
-            )
+            try:
+                persisted = persist_step(
+                    conn,
+                    run_id=run_id,
+                    incident_id=incident.id,
+                    step_index=step_index,
+                    holder=holder,
+                    model_input=model_input,
+                    model_output=model_output,
+                    tool_name=None,
+                    tool_input=None,
+                    tool_result=None,
+                    descriptors=[descriptor],
+                    next_status="completed",
+                )
+            except run_store.LeaseLostError:
+                logger.warning(
+                    "agent_loop_lease_lost_committing_step",
+                    run_id=str(run_id),
+                    step_index=step_index,
+                )
+                return LoopOutcome(status="lease_lost", run=run)
             run_store.release_lease(conn, run_id, holder)
             logger.info("agent_loop_finalized_end_turn", run_id=str(run_id))
             return LoopOutcome(status="finalized", run=persisted.run, final_incident_state=None)
@@ -196,19 +209,26 @@ def run_agent_loop(
         )
         next_status = _next_status_for(terminal_descriptor) if terminal_descriptor else "running"
 
-        persisted = persist_step(
-            conn,
-            run_id=run_id,
-            incident_id=incident.id,
-            step_index=step_index,
-            model_input=model_input,
-            model_output=model_output,
-            tool_name=tool_name,
-            tool_input=tool_input_list,
-            tool_result=tool_results,
-            descriptors=descriptors,
-            next_status=next_status,
-        )
+        try:
+            persisted = persist_step(
+                conn,
+                run_id=run_id,
+                incident_id=incident.id,
+                step_index=step_index,
+                holder=holder,
+                model_input=model_input,
+                model_output=model_output,
+                tool_name=tool_name,
+                tool_input=tool_input_list,
+                tool_result=tool_results,
+                descriptors=descriptors,
+                next_status=next_status,
+            )
+        except run_store.LeaseLostError:
+            logger.warning(
+                "agent_loop_lease_lost_committing_step", run_id=str(run_id), step_index=step_index
+            )
+            return LoopOutcome(status="lease_lost", run=run)
         run = persisted.run
         messages = [
             *messages,
@@ -236,19 +256,26 @@ def run_agent_loop(
         event_type="agent_message",
         payload={"kind": "max_steps_exceeded", "max_steps": max_steps},
     )
-    persisted = persist_step(
-        conn,
-        run_id=run_id,
-        incident_id=incident.id,
-        step_index=step_index,
-        model_input={"messages": messages},
-        model_output={"content": [], "stop_reason": "max_steps_exceeded"},
-        tool_name=None,
-        tool_input=None,
-        tool_result=None,
-        descriptors=[exhaustion_descriptor],
-        next_status="failed",
-    )
+    try:
+        persisted = persist_step(
+            conn,
+            run_id=run_id,
+            incident_id=incident.id,
+            step_index=step_index,
+            holder=holder,
+            model_input={"messages": messages},
+            model_output={"content": [], "stop_reason": "max_steps_exceeded"},
+            tool_name=None,
+            tool_input=None,
+            tool_result=None,
+            descriptors=[exhaustion_descriptor],
+            next_status="failed",
+        )
+    except run_store.LeaseLostError:
+        logger.warning(
+            "agent_loop_lease_lost_committing_step", run_id=str(run_id), step_index=step_index
+        )
+        return LoopOutcome(status="lease_lost", run=run)
     run_store.release_lease(conn, run_id, holder)
     logger.warning("agent_loop_max_steps_exceeded", run_id=str(run_id), max_steps=max_steps)
     return LoopOutcome(status="finalized", run=persisted.run, final_incident_state=None)
