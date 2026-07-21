@@ -127,3 +127,62 @@ def test_dsn_config_reads_from_environment(monkeypatch: pytest.MonkeyPatch) -> N
 
     monkeypatch.setenv("DATABASE_URL", "postgresql://example/dejaview")
     assert _dsn_from_env() == "postgresql://example/dejaview"
+
+
+# --- SECURITY.md F1: TLS enforcement on non-local DSNs ------------------------------------
+
+
+@pytest.mark.parametrize(
+    "dsn",
+    [
+        "postgresql://root@localhost:26257/dejaview?sslmode=disable",
+        "postgresql://root@127.0.0.1:26257/dejaview?sslmode=disable",
+        "postgresql://root@localhost:26257/dejaview",  # no sslmode at all is fine, too
+    ],
+)
+def test_assert_tls_enforced_allows_local_hosts_without_verified_tls(dsn: str) -> None:
+    from memory.connection import _assert_tls_enforced
+
+    _assert_tls_enforced(dsn)  # must not raise
+
+
+@pytest.mark.parametrize(
+    "dsn",
+    [
+        "postgresql://user:pw@prod.cockroachlabs.cloud:26257/dejaview",  # no sslmode
+        "postgresql://user:pw@prod.cockroachlabs.cloud:26257/dejaview?sslmode=disable",
+        "postgresql://user:pw@prod.cockroachlabs.cloud:26257/dejaview?sslmode=require",
+    ],
+)
+def test_assert_tls_enforced_fails_closed_on_non_local_hosts_without_verified_tls(
+    dsn: str,
+) -> None:
+    from memory.connection import InsecureConnectionError, _assert_tls_enforced
+
+    with pytest.raises(InsecureConnectionError):
+        _assert_tls_enforced(dsn)
+
+
+@pytest.mark.parametrize("sslmode", ["verify-full", "verify-ca"])
+def test_assert_tls_enforced_allows_non_local_hosts_with_verified_tls(sslmode: str) -> None:
+    from memory.connection import _assert_tls_enforced
+
+    dsn = (
+        f"postgresql://user:pw@prod.cockroachlabs.cloud:26257/dejaview"
+        f"?sslmode={sslmode}&sslrootcert=memory/certs/root.crt"
+    )
+    _assert_tls_enforced(dsn)  # must not raise
+
+
+def test_connect_raises_before_dialing_when_tls_is_not_enforced(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from memory.connection import InsecureConnectionError, connect
+
+    dialed = []
+    monkeypatch.setattr("psycopg.connect", lambda *a, **k: dialed.append((a, k)))
+
+    with pytest.raises(InsecureConnectionError):
+        connect(dsn="postgresql://user:pw@prod.cockroachlabs.cloud:26257/dejaview")
+
+    assert dialed == []  # never attempted the socket/TLS handshake

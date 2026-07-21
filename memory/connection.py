@@ -15,6 +15,7 @@ from __future__ import annotations
 import contextlib
 import os
 import threading
+from urllib.parse import parse_qs, urlsplit
 
 import psycopg
 
@@ -25,9 +26,24 @@ logger = get_logger(__name__)
 _APP_NAME = os.environ.get("APP_NAME", "dejaview")
 _DEFAULT_DSN_ENV_VAR = "DATABASE_URL"
 
+#: Hosts allowed to skip certificate-verified TLS (local single-node dev clusters only,
+#: PLAN.md §2.5 / SECURITY.md F1).
+_LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+
+#: `sslmode` values that actually verify the server certificate (protect against MITM), as
+#: opposed to `require`/`prefer`/`allow`/`disable` which either accept any cert or none.
+_VERIFIED_TLS_SSLMODES = frozenset({"verify-full", "verify-ca"})
+
 
 class ConnectionConfigError(RuntimeError):
     """Raised when the configured DSN environment variable is missing or empty."""
+
+
+class InsecureConnectionError(RuntimeError):
+    """Raised when a non-local DSN doesn't request certificate-verified TLS (SECURITY.md
+    F1, MEDIUM: "CRDB TLS not enforced in code" — a misconfigured SSM DSN could otherwise
+    connect unencrypted or without cert verification with no guardrail).
+    """
 
 
 def _dsn_from_env(env_var: str = _DEFAULT_DSN_ENV_VAR) -> str:
@@ -35,6 +51,32 @@ def _dsn_from_env(env_var: str = _DEFAULT_DSN_ENV_VAR) -> str:
     if not dsn:
         raise ConnectionConfigError(f"{env_var} is not set; see .env.example")
     return dsn
+
+
+def _assert_tls_enforced(dsn: str) -> None:
+    """Fail closed on a non-local DSN that doesn't request verified TLS (SECURITY.md F1).
+
+    Local development against `cockroach start-single-node --insecure` legitimately uses
+    `sslmode=disable` (no CA, no network exposure — PLAN.md §2.5/§7 M1). Anything reachable
+    over the network (CockroachDB Cloud, any remote host) MUST set `sslmode=verify-full` (or
+    `verify-ca`) so a misconfigured connection string can never silently fall back to an
+    unencrypted or certificate-unverified connection (deploy-gate checklist, SECURITY.md §6).
+
+    Raises:
+        InsecureConnectionError: the DSN's host isn't local and its `sslmode` isn't one of
+            `verify-full`/`verify-ca`.
+    """
+    parsed = urlsplit(dsn)
+    host = parsed.hostname or ""
+    if host in _LOCAL_HOSTS:
+        return
+    sslmode = parse_qs(parsed.query).get("sslmode", [None])[0]
+    if sslmode not in _VERIFIED_TLS_SSLMODES:
+        raise InsecureConnectionError(
+            f"refusing to connect to non-local host {host!r} without certificate-verified "
+            f"TLS (got sslmode={sslmode!r}); set sslmode=verify-full and sslrootcert to the "
+            f"CockroachDB Cloud CA bundle (memory/certs/) — SECURITY.md F1"
+        )
 
 
 def connect(dsn: str | None = None, *, autocommit: bool = False) -> psycopg.Connection:
@@ -49,8 +91,12 @@ def connect(dsn: str | None = None, *, autocommit: bool = False) -> psycopg.Conn
     Returns:
         An open, TLS-negotiated (per the DSN's ``sslmode``) psycopg connection tagged with
         ``application_name`` for visibility in the CockroachDB console.
+
+    Raises:
+        InsecureConnectionError: a non-local DSN doesn't request verified TLS (F1).
     """
     resolved_dsn = dsn or _dsn_from_env()
+    _assert_tls_enforced(resolved_dsn)
     return psycopg.connect(resolved_dsn, autocommit=autocommit, application_name=_APP_NAME)
 
 
