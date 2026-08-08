@@ -113,7 +113,11 @@ class FakeLLMClient:
     """
 
     def __init__(
-        self, script: list[ConverseResult] | None = None, *, crash_after: int | None = None
+        self,
+        script: list[ConverseResult] | None = None,
+        *,
+        crash_after: int | None = None,
+        raise_on_embed: BaseException | None = None,
     ) -> None:
         self.script = list(script or [])
         self.call_count = 0  # every attempt, success or crash
@@ -123,9 +127,17 @@ class FakeLLMClient:
         #: `SimulatedCrashError` instead of returning — simulating an invocation dying
         #: mid-loop. Reset to `None` before a "resumed" call to disarm it.
         self.crash_after = crash_after
+        #: If set, EVERY `embed()` call raises this exception instead of returning a vector
+        #: — simulates a genuine, catchable Bedrock/Titan failure (as opposed to
+        #: `crash_after`'s "the whole container died" simulation), for C1a robustness tests
+        #: (docs/COCKROACHDB_REVIEW.md robustness review: "a Bedrock exception raised
+        #: mid-loop must end the run `failed`, not wedge it `running`").
+        self.raise_on_embed = raise_on_embed
         self._lock = threading.Lock()
 
     def embed(self, text: str) -> list[float]:
+        if self.raise_on_embed is not None:
+            raise self.raise_on_embed
         return fake_embed(text)
 
     def converse(
