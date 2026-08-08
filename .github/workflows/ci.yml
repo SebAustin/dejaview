@@ -9,6 +9,7 @@ on:
 env:
   UV_VERSION: "0.11.18"
   COCKROACH_VERSION: "v26.2.3"
+  NODE_VERSION: "22"
 
 jobs:
   lint:
@@ -35,7 +36,7 @@ jobs:
       - run: uv run pytest -m "not integration" -q
 
   security:
-    name: dependency audit (pip-audit, SECURITY.md F5)
+    name: dependency audit (pip-audit + npm audit, SECURITY.md F5)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -48,6 +49,61 @@ jobs:
       # scan in CI"). `pip-audit` is a uv dev-dependency (pyproject.toml), so no ad-hoc
       # `uvx`/network tool-fetch is needed here.
       - run: uv run pip-audit
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      # `npm ci` only (never `npm install`/`npm audit fix`/`npm prune`): installs exactly
+      # what package-lock.json pins, including devDependencies, so the subsequent audit sees
+      # the real, reproducible dependency graph without mutating the lockfile.
+      - run: npm ci
+        working-directory: web
+      # Audits only the production dependency graph (`--omit=dev`) per SECURITY.md F5.
+      # KNOWN, currently unresolved finding as of this workflow change: react-router /
+      # react-router-dom < 7.19 (GHSA-qwww-vcr4-c8h2, HIGH) — the fix is a `web/package.json`
+      # dependency bump, out of scope for the change that added this gate (see the PR that
+      # introduced this comment for the full note). This step is intentionally left BLOCKING
+      # (not `continue-on-error`) so the finding stays visible until it's actually fixed,
+      # matching `pip-audit` above's "fails on any finding" behavior.
+      - run: npm audit --omit=dev
+        working-directory: web
+
+  secrets:
+    name: secret scan (gitleaks, SECURITY.md F5)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # gitleaks scans full git history, not just the working tree
+      # Pinned to the v3.0.0 tag's commit SHA (not a floating `@v3`) per this change's
+      # "pin to a specific version" requirement — supply-chain hygiene for a third-party
+      # Action. Free for personal-account repos (no GITLEAKS_LICENSE needed); would need one
+      # if this repo ever moves under a GitHub Organization (see gitleaks-action's README).
+      - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  web:
+    name: web (tsc, oxlint, vitest, build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+        working-directory: web
+      - run: npx tsc -b --noEmit
+        working-directory: web
+      - run: npm run lint
+        working-directory: web
+      - run: npm run test
+        working-directory: web
+      - run: npm run build
+        working-directory: web
 
   integration:
     name: integration tests + coverage gate (local CockroachDB)
@@ -72,5 +128,8 @@ jobs:
       # (`agent.fake_client.FakeLLMClient`) — no live AWS credentials needed or used here.
       - run: uv run pytest --cov --cov-report=term-missing
 
-  # web job (pnpm build/test) is added once web/ (M4) exists — not yet in this milestone.
+  # Note: `chaos/baseline.py` (`make baseline`) is a demo/reporting tool, not a CI gate —
+  # its qualitative claim is asserted by tests/e2e/test_baseline_comparison.py, which runs
+  # as part of the `integration` job above (matched by `pytest -m integration`, no separate
+  # marker needed).
   # scripts/smoke_bedrock.py is a live-AWS-credentials smoke test, deliberately NOT run here.
