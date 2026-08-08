@@ -133,8 +133,12 @@ artifact is prepared but not yet applied to a live cluster. F4/F6/F7 remain open
 originally assessed. See `docs/COCKROACHDB_REVIEW.md` for a separate, later CockroachDB-specific
 schema/query/transaction review (distinct from this STRIDE pass) that found 6 additional
 issues (a missing index, a missing statement timeout, a lease-fencing gap, and 3 lower-priority
-items) — none CRITICAL/HIGH; remediation of the 3 worth fixing before demo is tracked separately,
-not yet applied as of this writing.
+items) — none CRITICAL/HIGH. **The 3 worth fixing before demo have since been applied and
+verified**: `incidents_created_idx` (commit `f0d8dde`), `statement_timeout` /
+`idle_in_transaction_session_timeout` on connect (commit `d486f03`), and lease-fencing of the
+checkpoint commit (commit `515b5f3`, covered by a dedicated stale-holder regression test). The
+remaining 3 lower-priority items (no FK on `resolutions.memory_id`, SQLSTATE 40003 not retried,
+no efficient metadata-filtered vector path) remain open and accepted for the demo.
 
 ---
 
