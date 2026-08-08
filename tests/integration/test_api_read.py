@@ -123,6 +123,41 @@ def test_get_incident_detail_returns_frontend_aligned_shape(db_conn: psycopg.Con
         assert key in body
 
 
+# --- M7 (docs/COCKROACHDB_REVIEW.md robustness review): `?limit=` validation ------------
+
+
+def test_list_incidents_rejects_a_non_integer_limit_with_400_not_500(
+    db_conn: psycopg.Connection,
+) -> None:
+    response = route(
+        _get("/incidents", query={"limit": "not-a-number"}),
+        conn=db_conn,
+        agent_invoker=None,
+        llm_client=None,
+    )
+    assert response["statusCode"] == 422
+    assert "limit" in json.loads(response["body"])["error"]
+
+
+def test_list_incidents_rejects_a_non_positive_limit(db_conn: psycopg.Connection) -> None:
+    response = route(
+        _get("/incidents", query={"limit": "0"}), conn=db_conn, agent_invoker=None, llm_client=None
+    )
+    assert response["statusCode"] == 422
+
+
+def test_list_incidents_clamps_an_oversized_limit_instead_of_erroring(
+    db_conn: psycopg.Connection,
+) -> None:
+    response = route(
+        _get("/incidents", query={"limit": "999999"}),
+        conn=db_conn,
+        agent_invoker=None,
+        llm_client=None,
+    )
+    assert response["statusCode"] == 200  # clamped to _MAX_LIST_LIMIT, not rejected
+
+
 def test_recorded_agent_invoker_is_unused_by_read_endpoints() -> None:
     """Sanity check that read handlers never call the agent invoker (would be a real bug —
     reads must never trigger Bedrock work)."""

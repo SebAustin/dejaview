@@ -162,6 +162,22 @@ event referencing the accepted remediation text and its cited memory ids.
 
 **Response `200`:** the same full detail shape as `GET /incidents/{id}`.
 
+## `POST /incidents/{id}/abandon`
+
+H5 (docs/COCKROACHDB_REVIEW.md robustness review): a human's escape hatch for a run wedged
+by an agent-loop bug, a crashed/orphaned lease, or a triage nobody is finishing. Force-
+transitions the incident straight to `stale` — bypassing the agent entirely — from ANY
+non-terminal state (`open`, `diagnosing`, `awaiting_human`, `mitigated`; all already allow
+`-> stale` in the state machine, so this never needs a bespoke transition rule).
+
+**Body (optional):** `{"reason": "nobody is chasing this anymore"}` (`reason` optional, max
+2,000 chars).
+
+**Response `200`:** `{"incident": {"...": "state now stale"}}`
+
+Fails with `409` if the incident is already terminal (`resolved`/`failed`/`stale`) — the
+error body names the current state explicitly (`{"error": "...", "current_state": "..."}"`).
+
 ## Tool contract used internally (not a public HTTP endpoint)
 
 The agent's Bedrock Converse `toolConfig` (`agent/tools.py::TOOL_SPECS`) exposes six tools to

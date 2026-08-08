@@ -18,7 +18,7 @@ import pydantic
 from api.auth import authenticate
 from api.errors import BadRequestError, ConflictError, NotFoundError
 from api.incidents import _extract_diagnosis, build_incident_detail
-from api.schemas import AcknowledgeRequest, ResolveRequest
+from api.schemas import AbandonRequest, AcknowledgeRequest, ResolveRequest
 from api.serialization import to_jsonable
 from memory import event_store, incident_store, resolution_store, vector_store
 from memory.logging_config import get_logger
@@ -200,7 +200,49 @@ def handle_apply_fix(
     return {"status_code": 200, "body": to_jsonable(body)}
 
 
+def handle_abandon_incident(
+    conn: psycopg.Connection, *, headers: dict[str, str], incident_id: str, body: str | None
+) -> dict[str, Any]:
+    """Handle `POST /incidents/{id}/abandon` (H5, docs/COCKROACHDB_REVIEW.md robustness
+    review): a human's way out of a run wedged by an agent-loop bug, a crashed/orphaned
+    lease, or a triage nobody is going to finish. Force-transitions the incident straight to
+    `stale` — "no longer being pursued" — bypassing the agent entirely.
+
+    Distinct from `resolve` (a confirmed fix, FR-12) and from the agent's own `mark_state`
+    enum (which can never reach `resolved`, by design): `stale` is deliberately the ONE
+    target already reachable from every non-terminal state
+    (`memory/state_transitions.py::ALLOWED_TRANSITIONS` — `open`, `diagnosing`,
+    `awaiting_human`, and `mitigated` all already allow `-> stale`), so this endpoint never
+    needs its own bespoke transition rule and can never itself 409 except when the incident
+    is already terminal (already `resolved`/`failed`/`stale`).
+
+    Raises:
+        NotFoundError: no such incident (404).
+        ConflictError: the incident is already terminal — bubbles up from
+            `memory.state_transitions.InvalidTransitionError`, mapped in the router (409).
+    """
+    authenticate(headers)
+    parsed_id = _parse_incident_id(incident_id)
+    request = _parse_body(body, AbandonRequest) if body else AbandonRequest()
+
+    incident = incident_store.get_incident(conn, parsed_id)
+    if incident is None:
+        raise NotFoundError(f"incident {incident_id} not found")
+
+    incident, _changed = incident_store.update_incident_state(conn, parsed_id, "stale")
+    event_store.append_event(
+        conn,
+        incident_id=parsed_id,
+        event_type="human_action",
+        payload={"action": "abandon", "reason": request.reason},
+    )
+
+    logger.info("incident_abandoned", incident_id=str(parsed_id))
+    return {"status_code": 200, "body": to_jsonable({"incident": incident})}
+
+
 __all__ = [
+    "handle_abandon_incident",
     "handle_acknowledge_incident",
     "handle_apply_fix",
     "handle_resolve_incident",

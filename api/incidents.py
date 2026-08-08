@@ -17,21 +17,48 @@ from uuid import UUID
 import psycopg
 
 from api.auth import authenticate
-from api.errors import NotFoundError
+from api.errors import BadRequestError, NotFoundError
 from api.serialization import to_jsonable
 from memory import event_store, incident_store, resolution_store, run_step_store, run_store
 
 _DEFAULT_LIST_LIMIT = 50
+#: M7 (docs/COCKROACHDB_REVIEW.md robustness review): a hard ceiling on `?limit=` so a
+#: careless/hostile huge value can't force an unbounded table scan + sort.
+_MAX_LIST_LIMIT = 500
+
+
+def _parse_limit(raw: str | None) -> int:
+    """Parse and clamp `?limit=` (M7): a non-integer is a clear 400, not an unhandled 500 —
+    and any positive integer is clamped to `_MAX_LIST_LIMIT` rather than rejected outright,
+    since "you asked for too many, here's the max" is friendlier than a hard error for an
+    otherwise well-formed request.
+
+    Raises:
+        BadRequestError: `raw` isn't a parseable integer, or is non-positive.
+    """
+    if not raw:
+        return _DEFAULT_LIST_LIMIT
+    try:
+        limit = int(raw)
+    except ValueError as exc:
+        raise BadRequestError(f"limit must be an integer, got {raw!r}") from exc
+    if limit < 1:
+        raise BadRequestError(f"limit must be positive, got {limit}")
+    return min(limit, _MAX_LIST_LIMIT)
 
 
 def handle_list_incidents(
     conn: psycopg.Connection, *, headers: dict[str, str], query_params: dict[str, str] | None
 ) -> dict[str, Any]:
-    """Handle `GET /incidents?state=&limit=` (FR-8)."""
+    """Handle `GET /incidents?state=&limit=` (FR-8).
+
+    Raises:
+        BadRequestError: `limit` isn't a parseable positive integer (422).
+    """
     authenticate(headers)
     query_params = query_params or {}
     state = query_params.get("state") or None
-    limit = int(query_params.get("limit") or _DEFAULT_LIST_LIMIT)
+    limit = _parse_limit(query_params.get("limit"))
 
     incidents = incident_store.list_incidents(conn, state=state, limit=limit)
     return {"status_code": 200, "body": to_jsonable({"incidents": list(incidents)})}

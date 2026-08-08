@@ -13,11 +13,17 @@ import re
 from typing import Any
 
 from api import config
-from api.actions import handle_acknowledge_incident, handle_apply_fix, handle_resolve_incident
+from api.actions import (
+    handle_abandon_incident,
+    handle_acknowledge_incident,
+    handle_apply_fix,
+    handle_resolve_incident,
+)
 from api.agent_invoker import AgentInvoker
-from api.errors import ApiError, ConflictError, NotFoundError
+from api.errors import ApiError, NotFoundError
 from api.incidents import handle_get_incident, handle_list_incidents
 from api.ingest import handle_create_incident
+from memory.incident_store import IncidentNotFoundError
 from memory.incident_store import ValidationError as IncidentValidationError
 from memory.logging_config import get_logger
 from memory.state_transitions import InvalidTransitionError, UnknownStateError
@@ -30,6 +36,7 @@ _DETAIL_RE = re.compile(rf"^/incidents/{_INCIDENT_ID_RE}/?$")
 _RESOLVE_RE = re.compile(rf"^/incidents/{_INCIDENT_ID_RE}/resolve/?$")
 _ACKNOWLEDGE_RE = re.compile(rf"^/incidents/{_INCIDENT_ID_RE}/acknowledge/?$")
 _APPLY_FIX_RE = re.compile(rf"^/incidents/{_INCIDENT_ID_RE}/apply-fix/?$")
+_ABANDON_RE = re.compile(rf"^/incidents/{_INCIDENT_ID_RE}/abandon/?$")
 
 
 def _method(event: dict[str, Any]) -> str:
@@ -98,10 +105,29 @@ def route(
             method=method,
         )
         return build_response(exc.status_code, {"error": exc.message})
-    except (InvalidTransitionError, UnknownStateError) as exc:
-        return build_response(ConflictError(str(exc)).status_code, {"error": str(exc)})
-    except IncidentValidationError as exc:
+    except InvalidTransitionError as exc:
+        # H5 (docs/COCKROACHDB_REVIEW.md robustness review): build an explicit, friendly
+        # message from the exception's OWN `current`/`target` attributes rather than
+        # forwarding `str(exc)`'s raw internal wording — still names the current state (so a
+        # human/dashboard sees exactly why the action 409'd), just not as "leaked Python
+        # exception text".
+        message = (
+            f"incident is currently {exc.current!r}; it cannot be transitioned to "
+            f"{exc.target!r} from there"
+        )
+        return build_response(409, {"error": message, "current_state": exc.current})
+    except UnknownStateError as exc:
+        return build_response(409, {"error": str(exc)})
+    except IncidentNotFoundError as exc:
+        # Must be checked BEFORE IncidentValidationError: IncidentNotFoundError subclasses
+        # it, and a genuine "this id doesn't exist" case is a 404, not a 422 (M7).
         return build_response(NotFoundError(str(exc)).status_code, {"error": str(exc)})
+    except IncidentValidationError as exc:
+        # M7 (docs/COCKROACHDB_REVIEW.md robustness review): bad input shape (invalid
+        # severity, empty title, non-positive limit, ...) is a 422, never a 404 — the old
+        # blanket "any ValidationError -> 404" mapping made unrelated validation failures
+        # masquerade as "not found".
+        return build_response(422, {"error": str(exc)})
     except Exception:
         logger.exception("unhandled_api_error", path=path, method=method)
         return build_response(500, {"error": "internal server error"})
@@ -139,6 +165,10 @@ def _dispatch(
         )
     if method == "POST" and (match := _APPLY_FIX_RE.match(path)):
         return handle_apply_fix(conn, headers=headers, incident_id=match["incident_id"])
+    if method == "POST" and (match := _ABANDON_RE.match(path)):
+        return handle_abandon_incident(
+            conn, headers=headers, incident_id=match["incident_id"], body=body
+        )
     if method == "GET" and (match := _DETAIL_RE.match(path)):
         return handle_get_incident(conn, headers=headers, incident_id=match["incident_id"])
     if method == "GET" and path in ("/", "/health", "/healthz"):

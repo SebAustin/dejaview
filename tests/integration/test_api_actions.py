@@ -106,6 +106,11 @@ def test_resolve_from_open_state_is_rejected_with_409(db_conn: psycopg.Connectio
         llm_client=FakeLLMClient(),
     )
     assert response["statusCode"] == 409
+    body = json.loads(response["body"])
+    # H5: the message names the CURRENT state explicitly rather than surfacing raw
+    # exception text, and the current state is also available as a structured field.
+    assert "open" in body["error"]
+    assert body["current_state"] == "open"
 
 
 def test_resolve_from_awaiting_human_creates_resolution_and_recallable_memory(
@@ -232,3 +237,87 @@ def test_apply_fix_returns_404_for_unknown_incident(db_conn: psycopg.Connection)
         llm_client=None,
     )
     assert response["statusCode"] == 404
+
+
+# --- H5 (docs/COCKROACHDB_REVIEW.md robustness review): abandon — a human's escape hatch
+# --- for a run wedged in a non-terminal state.
+
+
+def test_abandon_requires_auth(db_conn: psycopg.Connection) -> None:
+    incident = _open_incident(db_conn)
+    response = route(
+        _post(f"/incidents/{incident.id}/abandon", None, api_key=None),
+        conn=db_conn,
+        agent_invoker=None,
+        llm_client=None,
+    )
+    assert response["statusCode"] == 401
+
+
+def test_abandon_returns_404_for_unknown_incident(db_conn: psycopg.Connection) -> None:
+    response = route(
+        _post("/incidents/00000000-0000-0000-0000-000000000000/abandon", None),
+        conn=db_conn,
+        agent_invoker=None,
+        llm_client=None,
+    )
+    assert response["statusCode"] == 404
+
+
+@pytest.mark.parametrize("starting_state", ["open", "diagnosing", "awaiting_human", "mitigated"])
+def test_abandon_moves_any_non_terminal_incident_to_stale(
+    db_conn: psycopg.Connection, starting_state: str
+) -> None:
+    incident = _open_incident(db_conn)
+    if starting_state != "open":
+        # Walk through the legal path to reach `starting_state` (state machine has no
+        # shortcuts — matches how `mark_state`/`resolve` reach these states for real).
+        path = {
+            "diagnosing": ["diagnosing"],
+            "awaiting_human": ["diagnosing", "awaiting_human"],
+            "mitigated": ["diagnosing", "mitigated"],
+        }[starting_state]
+        for state in path:
+            incident_store.update_incident_state(db_conn, incident.id, state)
+
+    response = route(
+        _post(f"/incidents/{incident.id}/abandon", {"reason": "nobody is chasing this anymore"}),
+        conn=db_conn,
+        agent_invoker=None,
+        llm_client=None,
+    )
+
+    assert response["statusCode"] == 200
+    body = json.loads(response["body"])
+    assert body["incident"]["state"] == "stale"
+
+    events = event_store.list_events(db_conn, incident.id)
+    abandon_events = [e for e in events if e.payload.get("action") == "abandon"]
+    assert len(abandon_events) == 1
+    assert abandon_events[0].payload["reason"] == "nobody is chasing this anymore"
+
+
+def test_abandon_an_already_terminal_incident_returns_409(db_conn: psycopg.Connection) -> None:
+    incident = _open_incident(db_conn)
+    incident_store.update_incident_state(db_conn, incident.id, "diagnosing")
+    incident_store.update_incident_state(db_conn, incident.id, "failed")
+
+    response = route(
+        _post(f"/incidents/{incident.id}/abandon", None),
+        conn=db_conn,
+        agent_invoker=None,
+        llm_client=None,
+    )
+
+    assert response["statusCode"] == 409
+
+
+def test_abandon_with_no_body_still_succeeds(db_conn: psycopg.Connection) -> None:
+    incident = _open_incident(db_conn)
+    response = route(
+        _post(f"/incidents/{incident.id}/abandon", body=None),
+        conn=db_conn,
+        agent_invoker=None,
+        llm_client=None,
+    )
+    assert response["statusCode"] == 200
