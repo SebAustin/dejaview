@@ -210,14 +210,57 @@ make ci        # lint + format-check + full coverage-gated test suite + dependen
 ```
 
 `make ci` runs `ruff check`, `ruff format --check`, `pytest --cov` (unit + integration
-together, an 80% gate on `memory/` + `agent/` + `api/`), and `pip-audit`. Verified locally
-while writing this doc: **227 tests passed, 86.80% coverage** (gate is 80%), zero lint
-findings, zero known dependency vulnerabilities. The web dashboard has its own suite
-(`cd web && npm test`, 34 tests / 8 files, verified passing) not yet wired into CI — see
-[runbook](docs/runbook.md) for known gaps.
+together, an 80% gate on `memory/` + `agent/` + `api/`), and `pip-audit`. See the verbatim
+`make ci` output captured in this repo's build log for the current pass/fail counts and
+coverage percentage.
+
+`.github/workflows/ci.yml` now also runs a `web` job (`npm ci`, `npx tsc -b --noEmit`,
+`npm run lint` (oxlint), `npm run test` (vitest, 34 tests / 8 files), `npm run build`) and a
+`secrets` job (`gitleaks`, pinned to a specific commit SHA, scanning full git history) —
+closing most of SECURITY.md F5. The `security` job also now runs `npm audit --omit=dev` in
+`web/` alongside `pip-audit`; **as of this change that step is a known, currently RED
+finding** — `react-router`/`react-router-dom` < 7.19 has a HIGH-severity advisory
+([GHSA-qwww-vcr4-c8h2](https://github.com/advisories/GHSA-qwww-vcr4-c8h2)) fixed by a
+dependency bump in `web/package.json`, which is out of scope for the change that added this
+gate (see that change's notes). The gate is deliberately left blocking, not silenced, so the
+finding stays visible until it's actually fixed.
 
 Other useful targets: `make test-unit` (fast, no DB), `make test-integration` (needs a local
-`cockroach` binary or `TEST_DATABASE_URL`), `make coverage`, `make lint`, `make audit`.
+`cockroach` binary or `TEST_DATABASE_URL`), `make coverage`, `make lint`, `make audit`,
+`make baseline` (see below).
+
+---
+
+## Memory vs. no-memory baseline (PLAN.md §12)
+
+```bash
+make baseline   # needs DATABASE_URL/API_KEY set and the schema already migrated
+```
+
+Automates the comparison PLAN.md §12 designed but never automated: `chaos/baseline.py` runs
+the SAME incident through the real agent loop twice against the SAME seeded CockroachDB —
+once with `search_memory` genuinely used, once with it structurally disabled (see the
+module's docstring for the honest scope note on what "disabled" means for a deterministic
+fake client) — and prints a side-by-side comparison table plus a machine-readable JSON
+report (`--json-out`). `tests/e2e/test_baseline_comparison.py` asserts the qualitative claim
+against a real local cluster: the memory-enabled arm recalls the seeded precedent above the
+similarity threshold and its remediation genuinely quotes the historical fix text; the
+no-memory arm cites nothing and reasons only from the incident report. A real captured run:
+
+```
+cited prior incident    yes                   no
+top similarity          0.9683                n/a
+search_memory called    yes                   no
+steps taken              4                     3
+final incident state    awaiting_human        awaiting_human
+```
+
+**Honest caveat:** re-running `chaos.baseline`/`chaos.seed.seed_database` repeatedly against
+an already-seeded database (instead of a fresh one) accumulates duplicate near-identical
+seed incidents, which can push the historical fix's specific memory row out of the recall
+window and degrade the memory arm's remediation to quoting the symptom text instead of the
+fix — it never crashes, just gets less specific. `make baseline` and the pytest gate both
+seed exactly once against a clean database, so this doesn't affect either.
 
 ---
 
