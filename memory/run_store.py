@@ -17,7 +17,7 @@ from psycopg.rows import tuple_row
 
 from memory.logging_config import get_logger
 from memory.models import AgentRun
-from memory.retry import run_in_txn
+from memory.retry import run_in_txn, run_read
 
 logger = get_logger(__name__)
 
@@ -93,17 +93,20 @@ def create_run(
 
 def get_run(conn: psycopg.Connection, run_id: UUID) -> AgentRun | None:
     """Fetch one agent run by id, or None if it doesn't exist (read-only)."""
-    with conn.cursor(row_factory=tuple_row) as cur:
+
+    def _read(cur: psycopg.Cursor) -> tuple[Any, ...] | None:
         cur.execute(f"SELECT {_SELECT_COLUMNS} FROM dejaview.agent_runs WHERE id = %s", (run_id,))
-        row = cur.fetchone()
-    conn.commit()
+        return cur.fetchone()
+
+    row = run_read(conn, _read, row_factory=tuple_row)
     return _row_to_run(row) if row else None
 
 
 def get_latest_run_for_incident(conn: psycopg.Connection, incident_id: UUID) -> AgentRun | None:
     """Fetch the most recently created agent run for an incident (FR-9 detail view),
     or None if the incident has no runs yet (read-only)."""
-    with conn.cursor(row_factory=tuple_row) as cur:
+
+    def _read(cur: psycopg.Cursor) -> tuple[Any, ...] | None:
         cur.execute(
             f"""
             SELECT {_SELECT_COLUMNS} FROM dejaview.agent_runs
@@ -111,8 +114,9 @@ def get_latest_run_for_incident(conn: psycopg.Connection, incident_id: UUID) -> 
             """,
             (incident_id,),
         )
-        row = cur.fetchone()
-    conn.commit()
+        return cur.fetchone()
+
+    row = run_read(conn, _read, row_factory=tuple_row)
     return _row_to_run(row) if row else None
 
 
@@ -169,14 +173,22 @@ def renew_lease(
     lease_seconds: int = DEFAULT_LEASE_SECONDS,
     max_retries: int | None = None,
 ) -> bool:
-    """Extend the lease `holder` currently owns. Returns False if it no longer owns it."""
+    """Extend the lease `holder` currently owns. Returns False if it no longer owns it.
+
+    H2 (docs/COCKROACHDB_REVIEW.md robustness review): the `WHERE` clause requires
+    `locked_until > now()`, matching `advance_step_cur`'s fence exactly — an
+    expired-but-unreclaimed lease is "lost", not silently renewable, just like it isn't
+    silently writable. Without this, a holder whose lease expired (but that no other
+    container ever claimed) could keep renewing forever, masking the fact that the fence in
+    `advance_step_cur` would independently reject its next commit.
+    """
 
     def _txn(cur: psycopg.Cursor) -> bool:
         cur.execute(
             """
             UPDATE dejaview.agent_runs
             SET locked_until = now() + (%s * INTERVAL '1 second'), updated_at = now()
-            WHERE id = %s AND locked_by = %s
+            WHERE id = %s AND locked_by = %s AND locked_until > now()
             RETURNING id
             """,
             (lease_seconds, run_id, holder),

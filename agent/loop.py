@@ -5,51 +5,50 @@ rebuild state from CockroachDB (never from memory), take up to `max_steps` Conve
 round-trips (each committed atomically via `agent/persist.py::persist_step`), and either
 finalize the run or release the lease and ask to be continued.
 
-**A note on the two ways the loop can stop without finalizing (PLAN.md §4.2's "ran out of
-steps/time" branch, disambiguated here):** running out of the per-run `max_steps` BUDGET is
-a safety valve against a runaway/looping model (NFR-7 cost control) — the run is marked
-`failed`, not silently re-invoked forever. Running out of the invocation's TIME budget
-(`deadline`) is the FR-7 "survives the 15-minute Lambda cap" path — the lease is released and
-`invoke_continuation` is called so a fresh container picks up exactly where this one stopped.
+**A note on the three ways the loop can stop without a clean model-driven finalize (PLAN.md
+§4.2's "ran out of steps/time" branch, disambiguated here, plus the C1 hardening added by
+docs/COCKROACHDB_REVIEW.md's robustness review):** running out of the per-run `max_steps`
+BUDGET is a safety valve against a runaway/looping model (NFR-7 cost control) — the run is
+marked `failed`, not silently re-invoked forever. Running out of the invocation's TIME
+budget (`deadline`) is the FR-7 "survives the 15-minute Lambda cap" path — the lease is
+released and `invoke_continuation` is called so a fresh container picks up exactly where
+this one stopped. **A non-lease exception during a step** (C1) — a genuine infrastructure
+failure (Bedrock/DB error), or a malformed model response that slipped past `agent/tools.py`'s
+own input validation — is caught, checkpointed as a `failed` terminal step with the lease
+released, and returned as `LoopOutcome(status="failed", ...)`. The run is NEVER left in
+`running` after an unhandled failure: Lambda's async-retry would otherwise replay the
+identical deterministic crash against a wedged, still-`running` row (3x Bedrock spend for
+nothing — see `infra/template.yaml`'s `EventInvokeConfig` for the complementary DLQ fix).
 """
 
 from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
 from uuid import UUID
 
 import psycopg
 
 from agent import config
 from agent.llm_client import LLMClient
+from agent.loop_recovery import (
+    abandon_run_on_error,
+    lease_lost_outcome,
+    persist_step_or_state_conflict,
+)
+from agent.loop_types import LoopOutcome
 from agent.messages import assistant_message, rebuild_messages, tool_result_message
 from agent.persist import persist_step
 from agent.prompts import build_system_prompt
 from agent.tools import TOOL_SPECS, WriteDescriptor, execute_tool
 from memory import incident_store, run_step_store, run_store
 from memory.logging_config import get_logger
-from memory.models import AgentRun
 
 logger = get_logger(__name__)
 
 #: Every `agent_runs.status` other than `running` means the loop's work is done — a
 #: duplicate/late invocation for such a run must exit without calling Bedrock again.
 TERMINAL_RUN_STATUSES = run_store.VALID_STATUSES - {"running"}
-
-
-@dataclass(frozen=True, slots=True)
-class LoopOutcome:
-    """What happened during one `run_agent_loop` invocation."""
-
-    status: str  # lease_not_acquired | already_terminal | finalized | continued | lease_lost
-    # "lease_lost" covers two distinct detections of the same underlying condition
-    # (docs/COCKROACHDB_REVIEW.md §5): `renew_lease` returning False *before* a step starts,
-    # and `persist.LeaseLostError` raised by the fenced `advance_step_cur` UPDATE *while*
-    # committing a step whose lease expired mid-flight (e.g. during a slow Bedrock call).
-    run: AgentRun | None = None
-    final_incident_state: str | None = None
 
 
 def _next_status_for(descriptor: WriteDescriptor) -> str:
@@ -92,9 +91,9 @@ def run_agent_loop(
             from a Lambda's remaining time). `None` means no time bound — only `max_steps`
             applies (the default for tests and local dev).
         invoke_continuation: Called with `run_id` when the loop stops due to the TIME
-            budget without finalizing, so a fresh invocation can resume. `None` (the
-            default) means "don't self-invoke" — the caller (e.g. a test) checks
-            `LoopOutcome.status == "continued"` and drives the next invocation itself.
+            budget, or a lost lease (H2), without finalizing, so a fresh invocation can
+            resume. `None` (the default) means "don't self-invoke" — the caller (e.g. a
+            test) checks `LoopOutcome.status` and drives the next invocation itself.
 
     Returns:
         A `LoopOutcome` describing what happened.
@@ -138,10 +137,6 @@ def run_agent_loop(
                 invoke_continuation(run_id)
             return LoopOutcome(status="continued", run=run)
 
-        if not run_store.renew_lease(conn, run_id, holder, lease_seconds=lease_seconds):
-            logger.warning("agent_loop_lease_lost", run_id=str(run_id), step_index=step_index)
-            return LoopOutcome(status="lease_lost", run=run)
-
         resp = llm_client.converse(
             messages=messages,
             tools=TOOL_SPECS,
@@ -151,6 +146,20 @@ def run_agent_loop(
         )
         model_input = {"messages": messages}
         model_output = {"content": resp.content, "stop_reason": resp.stop_reason}
+
+        # H2 (docs/COCKROACHDB_REVIEW.md robustness review): renew the lease AFTER Converse
+        # returns and BEFORE persist_step, not before the (potentially slow) Converse call —
+        # renewing before Converse meant a slow call could eat most/all of the lease budget,
+        # leaving persist_step's fence to reject a step NO OTHER holder ever contested. This
+        # also relies on `renew_lease` now sharing the fence's exact expiry semantics (an
+        # expired lease is lost, not silently renewable — see `memory/run_store.py`).
+        if not run_store.renew_lease(conn, run_id, holder, lease_seconds=lease_seconds):
+            return lease_lost_outcome(
+                run=run,
+                run_id=run_id,
+                step_index=step_index,
+                invoke_continuation=invoke_continuation,
+            )
 
         if not resp.tool_uses:
             # end_turn without a terminal tool call -> finalize with the model's own text.
@@ -175,30 +184,54 @@ def run_agent_loop(
                     next_status="completed",
                 )
             except run_store.LeaseLostError:
-                logger.warning(
-                    "agent_loop_lease_lost_committing_step",
-                    run_id=str(run_id),
+                return lease_lost_outcome(
+                    run=run,
+                    run_id=run_id,
                     step_index=step_index,
+                    invoke_continuation=invoke_continuation,
                 )
-                return LoopOutcome(status="lease_lost", run=run)
+            except Exception as exc:  # C1a — genuine infra failure committing this step
+                return abandon_run_on_error(
+                    conn,
+                    run_id=run_id,
+                    incident_id=incident.id,
+                    step_index=step_index,
+                    holder=holder,
+                    model_input=model_input,
+                    model_output=model_output,
+                    exc=exc,
+                )
             run_store.release_lease(conn, run_id, holder)
             logger.info("agent_loop_finalized_end_turn", run_id=str(run_id))
             return LoopOutcome(status="finalized", run=persisted.run, final_incident_state=None)
 
-        executed = [
-            (
-                block,
-                *execute_tool(
-                    conn,
-                    incident_id=incident.id,
-                    tool_name=block.name,
-                    tool_input=block.input,
-                    llm_client=llm_client,
-                    similarity_threshold=similarity_threshold,
-                ),
+        try:
+            executed = [
+                (
+                    block,
+                    *execute_tool(
+                        conn,
+                        incident_id=incident.id,
+                        tool_name=block.name,
+                        tool_input=block.input,
+                        llm_client=llm_client,
+                        similarity_threshold=similarity_threshold,
+                    ),
+                )
+                for block in resp.tool_uses
+            ]
+        except Exception as exc:  # C1a — e.g. a DB/embed failure inside execute_tool itself
+            return abandon_run_on_error(
+                conn,
+                run_id=run_id,
+                incident_id=incident.id,
+                step_index=step_index,
+                holder=holder,
+                model_input=model_input,
+                model_output=model_output,
+                exc=exc,
             )
-            for block in resp.tool_uses
-        ]
+
         tool_results = [result for _block, result, _descriptor in executed]
         descriptors = [descriptor for _block, _result, descriptor in executed]
         tool_name = ",".join(block.name for block, _r, _d in executed)
@@ -210,7 +243,7 @@ def run_agent_loop(
         next_status = _next_status_for(terminal_descriptor) if terminal_descriptor else "running"
 
         try:
-            persisted = persist_step(
+            persisted, state_conflict = persist_step_or_state_conflict(
                 conn,
                 run_id=run_id,
                 incident_id=incident.id,
@@ -225,16 +258,43 @@ def run_agent_loop(
                 next_status=next_status,
             )
         except run_store.LeaseLostError:
-            logger.warning(
-                "agent_loop_lease_lost_committing_step", run_id=str(run_id), step_index=step_index
+            return lease_lost_outcome(
+                run=run,
+                run_id=run_id,
+                step_index=step_index,
+                invoke_continuation=invoke_continuation,
             )
-            return LoopOutcome(status="lease_lost", run=run)
+        except Exception as exc:  # C1a — genuine infra failure committing this step
+            return abandon_run_on_error(
+                conn,
+                run_id=run_id,
+                incident_id=incident.id,
+                step_index=step_index,
+                holder=holder,
+                model_input=model_input,
+                model_output=model_output,
+                exc=exc,
+            )
         run = persisted.run
         messages = [
             *messages,
             assistant_message(resp),
             tool_result_message(resp.content, tool_results),
         ]
+
+        if state_conflict:
+            # C1c: the model's proposed transition lost to a concurrent human action — the
+            # run is done (gracefully), but NOT via the model's own attempted target state.
+            run_store.release_lease(conn, run_id, holder)
+            final_incident = incident_store.get_incident(conn, incident.id)
+            logger.info(
+                "agent_loop_finalized_state_conflict", run_id=str(run_id), step_index=step_index
+            )
+            return LoopOutcome(
+                status="finalized",
+                run=run,
+                final_incident_state=final_incident.state if final_incident else None,
+            )
 
         if terminal_descriptor:
             run_store.release_lease(conn, run_id, holder)
@@ -272,10 +332,20 @@ def run_agent_loop(
             next_status="failed",
         )
     except run_store.LeaseLostError:
-        logger.warning(
-            "agent_loop_lease_lost_committing_step", run_id=str(run_id), step_index=step_index
+        return lease_lost_outcome(
+            run=run, run_id=run_id, step_index=step_index, invoke_continuation=invoke_continuation
         )
-        return LoopOutcome(status="lease_lost", run=run)
+    except Exception as exc:  # C1a
+        return abandon_run_on_error(
+            conn,
+            run_id=run_id,
+            incident_id=incident.id,
+            step_index=step_index,
+            holder=holder,
+            model_input={"messages": messages},
+            model_output={"content": [], "stop_reason": "max_steps_exceeded"},
+            exc=exc,
+        )
     run_store.release_lease(conn, run_id, holder)
     logger.warning("agent_loop_max_steps_exceeded", run_id=str(run_id), max_steps=max_steps)
     return LoopOutcome(status="finalized", run=persisted.run, final_incident_state=None)
