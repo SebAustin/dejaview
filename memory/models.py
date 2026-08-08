@@ -36,6 +36,7 @@ class IncidentEvent:
     incident_id: UUID
     run_id: UUID | None
     step_index: int | None
+    ordinal: int
     seq: int
     event_type: str
     payload: dict[str, Any]

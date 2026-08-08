@@ -41,15 +41,20 @@ CREATE TABLE IF NOT EXISTS dejaview.incident_events (
   incident_id UUID NOT NULL REFERENCES dejaview.incidents(id),  -- FK kept: low write volume, integrity matters
   run_id      UUID NULL,          -- dejaview.agent_runs.id when emitted by a loop step
   step_index  INT8 NULL,          -- the loop step that emitted it (NULL for human/ingest events)
+  -- H3 (docs/COCKROACHDB_REVIEW.md robustness review): disambiguates multiple events of the
+  -- SAME event_type emitted within one step (e.g. propose_diagnosis + propose_remediation
+  -- both write event_type='agent_message' in a single turn when Claude does parallel tool
+  -- use). Assigned by agent/persist.py as the event descriptor's position within the step.
+  ordinal     INT8 NOT NULL DEFAULT 0,
   seq         INT8 NOT NULL,
   event_type  STRING NOT NULL,    -- state_change | tool_call | agent_message | human_action | ingest
   payload     JSONB NOT NULL DEFAULT '{}',
   created_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
   CONSTRAINT incident_events_incident_seq_unique UNIQUE (incident_id, seq),
   -- Idempotency key for replayed agent writes: re-running step k re-inserts the same
-  -- (run_id, step_index, event_type) -> ON CONFLICT DO NOTHING makes replay a no-op.
-  -- Partial unique so the many rows with NULL run_id (human/ingest) don't collide.
-  CONSTRAINT incident_events_run_step_type_unique UNIQUE (run_id, step_index, event_type) WHERE run_id IS NOT NULL
+  -- (run_id, step_index, event_type, ordinal) -> ON CONFLICT DO NOTHING makes replay a
+  -- no-op. Partial unique so the many rows with NULL run_id (human/ingest) don't collide.
+  CONSTRAINT incident_events_run_step_type_unique UNIQUE (run_id, step_index, event_type, ordinal) WHERE run_id IS NOT NULL
 );
 
 -- Semantic memory (FR-3/FR-6). kind = episodic (incident summary) | procedural (what fixed it).

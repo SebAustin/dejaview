@@ -24,6 +24,19 @@ from memory.run_step_store import insert_run_step_cur
 from memory.run_store import advance_step_cur
 
 
+class PersistStepIntegrityError(RuntimeError):
+    """Raised when an event write silently no-oped on a FRESH step commit (H3,
+    docs/COCKROACHDB_REVIEW.md robustness review).
+
+    A no-op `ON CONFLICT DO NOTHING` insert is only legitimate when it's a REPLAY of an
+    already-committed step (`insert_run_step_cur` also returns `None` in that case, since
+    `agent_run_steps` and its events always commit together). If the step's checkpoint row
+    is brand new (`step is not None`) but one of its event writes still no-ops, that event
+    was silently dropped for a real reason — most likely two descriptors in this step
+    computed the same `(event_type, ordinal)` idempotency key — and must not pass silently.
+    """
+
+
 @dataclass(frozen=True, slots=True)
 class PersistedStep:
     """What actually got written for one step (checkpoint replay may mean `step is None`)."""
@@ -82,6 +95,12 @@ def persist_step(
             commit time — the whole transaction is rolled back, so nothing from this step
             becomes durable; the caller (`agent/loop.py`) must abandon the step rather than
             treat it as completed.
+        PersistStepIntegrityError: an event write silently no-oped on a step that was NOT a
+            checkpoint replay (H3) — the whole transaction is rolled back.
+        memory.state_transitions.InvalidTransitionError: a `state_change` descriptor's
+            target isn't reachable from the incident's CURRENT state (e.g. a human already
+            moved it) — the whole transaction is rolled back; `agent/loop.py` treats this as
+            a benign finalization, not a hard failure (C1c).
     """
 
     def _txn(cur: psycopg.Cursor) -> PersistedStep:
@@ -95,8 +114,12 @@ def persist_step(
             tool_input=tool_input,
             tool_result=tool_result,
         )
+        # H3: `ordinal` = this descriptor's position within the step, so two same-`event_type`
+        # descriptors in one step (e.g. propose_diagnosis + propose_remediation, both
+        # "agent_message") get distinct idempotency keys instead of colliding.
+        fresh_commit = step is not None
         applied_events: list[IncidentEvent] = []
-        for descriptor in descriptors:
+        for ordinal, descriptor in enumerate(descriptors):
             if descriptor.kind == "event":
                 event = append_event_cur(
                     cur,
@@ -105,9 +128,20 @@ def persist_step(
                     payload=descriptor.payload,
                     run_id=run_id,
                     step_index=step_index,
+                    ordinal=ordinal,
                 )
                 if event is not None:
                     applied_events.append(event)
+                elif fresh_commit:
+                    # Not a legitimate checkpoint replay (the step row itself is brand new) —
+                    # this event was silently dropped for a real reason. Raise rather than
+                    # continue so the caller sees a loud failure instead of a null
+                    # remediation_text on the dashboard.
+                    raise PersistStepIntegrityError(
+                        f"event write no-oped on a fresh step commit: run_id={run_id} "
+                        f"step_index={step_index} ordinal={ordinal} "
+                        f"event_type={descriptor.event_type!r}"
+                    )
             elif descriptor.kind == "state_change":
                 update_incident_state_cur(cur, incident_id, descriptor.target_state)
         updated_run = advance_step_cur(
@@ -118,4 +152,4 @@ def persist_step(
     return run_in_txn(conn, _txn)
 
 
-__all__ = ["PersistedStep", "persist_step"]
+__all__ = ["PersistStepIntegrityError", "PersistedStep", "persist_step"]

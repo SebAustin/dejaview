@@ -19,7 +19,7 @@ from psycopg.types.json import Jsonb
 
 from memory.logging_config import get_logger
 from memory.models import IncidentEvent
-from memory.retry import run_in_txn
+from memory.retry import run_in_txn, run_read
 
 logger = get_logger(__name__)
 
@@ -27,7 +27,9 @@ VALID_EVENT_TYPES = frozenset(
     {"state_change", "tool_call", "agent_message", "human_action", "ingest"}
 )
 
-_SELECT_COLUMNS = "id, incident_id, run_id, step_index, seq, event_type, payload, created_at"
+_SELECT_COLUMNS = (
+    "id, incident_id, run_id, step_index, ordinal, seq, event_type, payload, created_at"
+)
 
 _INSERT_SQL = f"""
 WITH next_seq AS (
@@ -35,10 +37,12 @@ WITH next_seq AS (
     FROM dejaview.incident_events
     WHERE incident_id = %(incident_id)s
 )
-INSERT INTO dejaview.incident_events (incident_id, run_id, step_index, seq, event_type, payload)
-SELECT %(incident_id)s, %(run_id)s, %(step_index)s, next_seq.seq, %(event_type)s, %(payload)s
+INSERT INTO dejaview.incident_events
+    (incident_id, run_id, step_index, ordinal, seq, event_type, payload)
+SELECT %(incident_id)s, %(run_id)s, %(step_index)s, %(ordinal)s, next_seq.seq, %(event_type)s,
+    %(payload)s
 FROM next_seq
-ON CONFLICT (run_id, step_index, event_type) WHERE run_id IS NOT NULL DO NOTHING
+ON CONFLICT (run_id, step_index, event_type, ordinal) WHERE run_id IS NOT NULL DO NOTHING
 RETURNING {_SELECT_COLUMNS}
 """
 
@@ -48,12 +52,13 @@ class ValidationError(ValueError):
 
 
 def _row_to_event(row: tuple[Any, ...]) -> IncidentEvent:
-    (id_, incident_id, run_id, step_index, seq, event_type, payload, created_at) = row
+    (id_, incident_id, run_id, step_index, ordinal, seq, event_type, payload, created_at) = row
     return IncidentEvent(
         id=id_,
         incident_id=incident_id,
         run_id=run_id,
         step_index=step_index,
+        ordinal=ordinal,
         seq=seq,
         event_type=event_type,
         payload=payload or {},
@@ -78,6 +83,7 @@ def append_event_cur(
     payload: dict[str, Any] | None = None,
     run_id: UUID | None = None,
     step_index: int | None = None,
+    ordinal: int = 0,
 ) -> IncidentEvent | None:
     """Cursor-level insert, no commit — composable inside a caller-managed transaction.
 
@@ -85,12 +91,21 @@ def append_event_cur(
     together with its `agent_run_steps` checkpoint and any incident state change (PLAN.md
     §4.1). Standalone callers should use `append_event` instead, which validates input and
     owns its own transaction via `run_in_txn`.
+
+    Args:
+        ordinal: Disambiguates multiple events of the SAME `event_type` emitted within one
+            step (H3, docs/COCKROACHDB_REVIEW.md robustness review) — e.g. a single turn
+            calling both `propose_diagnosis` and `propose_remediation`, which both write
+            `event_type="agent_message"`. `agent/persist.py` assigns this as the
+            descriptor's position within the step. Defaults to `0` for the common
+            one-event-per-step case.
     """
     _validate_event_inputs(event_type, run_id, step_index)
     params = {
         "incident_id": incident_id,
         "run_id": run_id,
         "step_index": step_index,
+        "ordinal": ordinal,
         "event_type": event_type,
         "payload": Jsonb(payload or {}),
     }
@@ -107,6 +122,7 @@ def append_event(
     payload: dict[str, Any] | None = None,
     run_id: UUID | None = None,
     step_index: int | None = None,
+    ordinal: int = 0,
     max_retries: int | None = None,
 ) -> IncidentEvent | None:
     """Append one event to an incident's timeline (FR-5), in its own transaction.
@@ -118,11 +134,13 @@ def append_event(
         payload: Optional structured event payload (defaults to `{}`).
         run_id: The `agent_runs.id` that emitted this event, or None for human/ingest events.
         step_index: The loop step that emitted this event; required iff `run_id` is set.
+        ordinal: See `append_event_cur` (H3) — disambiguates same-type events in one step.
         max_retries: Optional override for the 40001 retry budget.
 
     Returns:
         The inserted `IncidentEvent`, or `None` if this exact `(run_id, step_index,
-        event_type)` was already recorded (idempotent checkpoint replay, PLAN.md §4.3).
+        event_type, ordinal)` was already recorded (idempotent checkpoint replay, PLAN.md
+        §4.3).
 
     Raises:
         ValidationError: `event_type` is unknown, or `run_id`/`step_index` are inconsistent.
@@ -137,6 +155,7 @@ def append_event(
             payload=payload,
             run_id=run_id,
             step_index=step_index,
+            ordinal=ordinal,
         )
 
     kwargs = {} if max_retries is None else {"max_retries": max_retries}
@@ -147,6 +166,7 @@ def append_event(
             incident_id=str(incident_id),
             run_id=str(run_id) if run_id else None,
             step_index=step_index,
+            ordinal=ordinal,
             event_type=event_type,
         )
     else:
@@ -162,7 +182,8 @@ def append_event(
 
 def list_events(conn: psycopg.Connection, incident_id: UUID) -> Sequence[IncidentEvent]:
     """Return an incident's full timeline in `seq` order (read-only)."""
-    with conn.cursor(row_factory=tuple_row) as cur:
+
+    def _read(cur: psycopg.Cursor) -> list[tuple[Any, ...]]:
         cur.execute(
             f"""
             SELECT {_SELECT_COLUMNS} FROM dejaview.incident_events
@@ -170,8 +191,9 @@ def list_events(conn: psycopg.Connection, incident_id: UUID) -> Sequence[Inciden
             """,
             (incident_id,),
         )
-        rows = cur.fetchall()
-    conn.commit()
+        return cur.fetchall()
+
+    rows = run_read(conn, _read, row_factory=tuple_row)
     return [_row_to_event(row) for row in rows]
 
 
