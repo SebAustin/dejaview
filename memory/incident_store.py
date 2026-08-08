@@ -17,7 +17,7 @@ from psycopg.types.json import Jsonb
 
 from memory.logging_config import get_logger
 from memory.models import Incident
-from memory.retry import run_in_txn
+from memory.retry import run_in_txn, run_read
 from memory.state_transitions import ALL_STATES, is_noop_transition, validate_transition
 
 logger = get_logger(__name__)
@@ -41,6 +41,16 @@ ORDER BY created_at DESC LIMIT %(limit)s
 
 class ValidationError(ValueError):
     """Raised when incident input fails app-layer validation before hitting SQL."""
+
+
+class IncidentNotFoundError(ValidationError):
+    """Raised when a referenced incident id doesn't exist — a distinct case from a bad
+    input shape (M7, docs/COCKROACHDB_REVIEW.md robustness review). Subclasses
+    `ValidationError` so existing `except ValidationError` call sites keep working, but lets
+    `api/router.py` map THIS specific case to 404 while other `ValidationError`s (bad
+    severity, empty title, non-positive limit, ...) correctly map to 422 instead of both
+    collapsing onto the same "not found" response.
+    """
 
 
 def _row_to_incident(row: tuple[Any, ...]) -> Incident:
@@ -118,13 +128,15 @@ def create_incident(
 
 def get_incident(conn: psycopg.Connection, incident_id: UUID) -> Incident | None:
     """Fetch one incident by id, or None if it doesn't exist. Read-only, no txn needed."""
-    with conn.cursor(row_factory=tuple_row) as cur:
+
+    def _read(cur: psycopg.Cursor) -> tuple[Any, ...] | None:
         cur.execute(
             f"SELECT {_SELECT_COLUMNS} FROM dejaview.incidents WHERE id = %s",
             (incident_id,),
         )
-        row = cur.fetchone()
-    conn.commit()  # close the read-only implicit txn; keeps the connection idle for reuse
+        return cur.fetchone()
+
+    row = run_read(conn, _read, row_factory=tuple_row)
     return _row_to_incident(row) if row else None
 
 
@@ -137,13 +149,15 @@ def list_incidents(
     """List incidents, most-recently-created first (FR-8), optionally filtered by state."""
     if limit <= 0:
         raise ValidationError("limit must be positive")
-    with conn.cursor(row_factory=tuple_row) as cur:
+
+    def _read(cur: psycopg.Cursor) -> list[tuple[Any, ...]]:
         if state is not None:
             cur.execute(_LIST_FILTERED_SQL, {"state": state, "limit": limit})
         else:
             cur.execute(_LIST_UNFILTERED_SQL, {"limit": limit})
-        rows = cur.fetchall()
-    conn.commit()
+        return cur.fetchall()
+
+    rows = run_read(conn, _read, row_factory=tuple_row)
     return [_row_to_incident(row) for row in rows]
 
 
@@ -162,13 +176,15 @@ def explain_list_incidents(
     """
     if limit <= 0:
         raise ValidationError("limit must be positive")
-    with conn.cursor(row_factory=tuple_row) as cur:
+
+    def _read(cur: psycopg.Cursor) -> list[tuple[Any, ...]]:
         if state is not None:
             cur.execute(f"EXPLAIN {_LIST_FILTERED_SQL}", {"state": state, "limit": limit})
         else:
             cur.execute(f"EXPLAIN {_LIST_UNFILTERED_SQL}", {"limit": limit})
-        rows = cur.fetchall()
-    conn.commit()
+        return cur.fetchall()
+
+    rows = run_read(conn, _read, row_factory=tuple_row)
     return "\n".join(str(row[0]) for row in rows)
 
 
@@ -196,7 +212,7 @@ def update_incident_state(
         whether a write actually occurred.
 
     Raises:
-        ValidationError: `incident_id` doesn't exist.
+        IncidentNotFoundError: `incident_id` doesn't exist.
         UnknownStateError / InvalidTransitionError: see `memory.state_transitions`.
     """
 
@@ -224,7 +240,7 @@ def update_incident_state_cur(
     transaction via `run_in_txn`.
 
     Raises:
-        ValidationError: `incident_id` doesn't exist.
+        IncidentNotFoundError: `incident_id` doesn't exist.
         UnknownStateError / InvalidTransitionError: see `memory.state_transitions`.
     """
     cur.execute(
@@ -233,7 +249,7 @@ def update_incident_state_cur(
     )
     row = cur.fetchone()
     if row is None:
-        raise ValidationError(f"incident {incident_id} does not exist")
+        raise IncidentNotFoundError(f"incident {incident_id} does not exist")
     current = _row_to_incident(row)
     validate_transition(current.state, target_state)
     if is_noop_transition(current.state, target_state):
@@ -251,6 +267,7 @@ def update_incident_state_cur(
 
 __all__ = [
     "ALL_STATES",
+    "IncidentNotFoundError",
     "ValidationError",
     "create_incident",
     "explain_list_incidents",

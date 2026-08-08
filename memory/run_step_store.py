@@ -18,7 +18,7 @@ from psycopg.types.json import Jsonb
 
 from memory.logging_config import get_logger
 from memory.models import AgentRunStep
-from memory.retry import run_in_txn
+from memory.retry import run_in_txn, run_read
 
 logger = get_logger(__name__)
 
@@ -136,7 +136,8 @@ def get_run_steps(conn: psycopg.Connection, run_id: UUID) -> Sequence[AgentRunSt
     """Return a run's checkpointed steps in order (used to deterministically rebuild the
     Converse message list on resume, PLAN.md §4.3).
     """
-    with conn.cursor(row_factory=tuple_row) as cur:
+
+    def _read(cur: psycopg.Cursor) -> list[tuple[Any, ...]]:
         cur.execute(
             f"""
             SELECT {_SELECT_COLUMNS} FROM dejaview.agent_run_steps
@@ -144,8 +145,9 @@ def get_run_steps(conn: psycopg.Connection, run_id: UUID) -> Sequence[AgentRunSt
             """,
             (run_id,),
         )
-        rows = cur.fetchall()
-    conn.commit()
+        return cur.fetchall()
+
+    rows = run_read(conn, _read, row_factory=tuple_row)
     return [_row_to_step(row) for row in rows]
 
 

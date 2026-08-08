@@ -17,7 +17,7 @@ from psycopg.rows import tuple_row
 
 from memory.logging_config import get_logger
 from memory.models import Resolution
-from memory.retry import run_in_txn
+from memory.retry import run_in_txn, run_read
 
 logger = get_logger(__name__)
 
@@ -127,7 +127,8 @@ def link_memory(
 
 def get_resolutions_for_incident(conn: psycopg.Connection, incident_id: UUID) -> list[Resolution]:
     """Return all resolutions recorded for an incident, oldest first (read-only)."""
-    with conn.cursor(row_factory=tuple_row) as cur:
+
+    def _read(cur: psycopg.Cursor) -> list[tuple[Any, ...]]:
         cur.execute(
             f"""
             SELECT {_SELECT_COLUMNS} FROM dejaview.resolutions
@@ -135,8 +136,9 @@ def get_resolutions_for_incident(conn: psycopg.Connection, incident_id: UUID) ->
             """,
             (incident_id,),
         )
-        rows = cur.fetchall()
-    conn.commit()
+        return cur.fetchall()
+
+    rows = run_read(conn, _read, row_factory=tuple_row)
     return [_row_to_resolution(row) for row in rows]
 
 

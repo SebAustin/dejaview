@@ -8,7 +8,7 @@ from __future__ import annotations
 import psycopg
 import pytest
 
-from memory.retry import RetryExhaustedError, is_serialization_failure, run_in_txn
+from memory.retry import RetryExhaustedError, is_serialization_failure, run_in_txn, run_read
 
 
 class _FakeCursor:
@@ -25,8 +25,10 @@ class _FakeConnection:
     def __init__(self) -> None:
         self.commits = 0
         self.rollbacks = 0
+        self.last_row_factory: object | None = None
 
-    def cursor(self) -> _FakeCursor:
+    def cursor(self, row_factory: object | None = None) -> _FakeCursor:
+        self.last_row_factory = row_factory
         return _FakeCursor()
 
     def commit(self) -> None:
@@ -118,3 +120,43 @@ def test_run_in_txn_rolls_back_on_non_psycopg_exception_mid_fn() -> None:
 
     assert conn.rollbacks == 1
     assert conn.commits == 0
+
+
+# --- run_read (M10, docs/COCKROACHDB_REVIEW.md robustness review) -----------------------
+
+
+def test_run_read_commits_on_success() -> None:
+    conn = _FakeConnection()
+
+    result = run_read(conn, lambda cur: "some rows")
+
+    assert result == "some rows"
+    assert conn.commits == 1
+    assert conn.rollbacks == 0
+
+
+def test_run_read_rolls_back_instead_of_leaving_the_connection_mid_transaction_on_failure() -> None:
+    """M10: the bug this fixes — a bare `with conn.cursor() as cur: ...` followed by a
+    `conn.commit()` OUTSIDE the cursor block skips the commit entirely if `execute` raises,
+    leaving the connection in `InFailedSqlTransaction` for every later statement. `run_read`
+    must always roll back on failure instead.
+    """
+    conn = _FakeConnection()
+
+    def _boom(_cur: object) -> None:
+        raise psycopg.OperationalError("simulated statement_timeout (57014)")
+
+    with pytest.raises(psycopg.OperationalError):
+        run_read(conn, _boom)
+
+    assert conn.rollbacks == 1
+    assert conn.commits == 0
+
+
+def test_run_read_passes_through_the_row_factory() -> None:
+    conn = _FakeConnection()
+    sentinel_row_factory = object()
+
+    run_read(conn, lambda cur: None, row_factory=sentinel_row_factory)
+
+    assert conn.last_row_factory is sentinel_row_factory

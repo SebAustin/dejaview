@@ -23,7 +23,7 @@ from psycopg.types.json import Jsonb
 
 from memory.logging_config import get_logger
 from memory.models import MemoryMatch
-from memory.retry import run_in_txn
+from memory.retry import run_in_txn, run_read
 
 logger = get_logger(__name__)
 
@@ -152,10 +152,12 @@ def recall(
     if top_k <= 0:
         raise ValidationError("top_k must be positive")
     vector_literal = vector_to_literal(query_embedding)
-    with conn.cursor(row_factory=tuple_row) as cur:
+
+    def _read(cur: psycopg.Cursor) -> list[tuple[Any, ...]]:
         cur.execute(_RECALL_SQL, {"query_vec": vector_literal, "top_k": top_k})
-        rows = cur.fetchall()
-    conn.commit()
+        return cur.fetchall()
+
+    rows = run_read(conn, _read, row_factory=tuple_row)
     return [_row_to_match(row) for row in rows]
 
 
@@ -171,10 +173,12 @@ def explain_recall(
     `vector search` / `memories_embedding_cos_idx` rather than a full scan.
     """
     vector_literal = vector_to_literal(query_embedding)
-    with conn.cursor(row_factory=tuple_row) as cur:
+
+    def _read(cur: psycopg.Cursor) -> list[tuple[Any, ...]]:
         cur.execute(f"EXPLAIN {_RECALL_SQL}", {"query_vec": vector_literal, "top_k": top_k})
-        rows = cur.fetchall()
-    conn.commit()
+        return cur.fetchall()
+
+    rows = run_read(conn, _read, row_factory=tuple_row)
     return "\n".join(str(row[0]) for row in rows)
 
 

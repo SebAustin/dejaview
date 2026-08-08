@@ -11,6 +11,7 @@ from __future__ import annotations
 import random
 import time
 from collections.abc import Callable
+from typing import Any
 
 import psycopg
 
@@ -102,3 +103,40 @@ def run_in_txn[T](
             )
             sleep(delay)
             attempt += 1
+
+
+def run_read[T](
+    conn: psycopg.Connection,
+    fn: Callable[[psycopg.Cursor], T],
+    *,
+    row_factory: Any | None = None,
+) -> T:
+    """Run a read-only `fn(cursor)` and always leave `conn` idle afterwards (M10,
+    docs/COCKROACHDB_REVIEW.md robustness review).
+
+    Every read-only store function used to do `with conn.cursor() as cur: ...` followed by
+    a bare `conn.commit()` call sitting OUTSIDE the cursor block. If `fn` (an `execute`)
+    raised, that `commit()` was skipped and the pooled/warm connection was left in
+    CockroachDB's `InFailedSqlTransaction` state — every later statement on that same
+    connection then failed with a confusing "current transaction is aborted" error instead
+    of the original one. `run_read` wraps the same pattern in `try/finally` so a failure
+    always rolls back and a success always commits, either way returning the connection to
+    a clean idle state before this function returns (or re-raises).
+
+    Args:
+        conn: An open psycopg connection.
+        fn: Performs the read against a cursor and returns a result.
+        row_factory: Optional cursor row factory (e.g. `psycopg.rows.tuple_row`).
+
+    Returns:
+        Whatever `fn` returns.
+    """
+    kwargs: dict[str, Any] = {} if row_factory is None else {"row_factory": row_factory}
+    try:
+        with conn.cursor(**kwargs) as cur:
+            result = fn(cur)
+        conn.commit()
+        return result
+    except Exception:
+        conn.rollback()
+        raise

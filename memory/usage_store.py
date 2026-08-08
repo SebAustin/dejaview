@@ -13,7 +13,7 @@ from datetime import date
 import psycopg
 
 from memory.logging_config import get_logger
-from memory.retry import run_in_txn
+from memory.retry import run_in_txn, run_read
 
 logger = get_logger(__name__)
 
@@ -69,13 +69,15 @@ def increment_and_get_usage(
 def get_usage(conn: psycopg.Connection, *, api_key_hash: str, day: date | None = None) -> int:
     """Return today's invocation count for `api_key_hash` without incrementing it."""
     bucket = day or date.today()
-    with conn.cursor() as cur:
+
+    def _read(cur: psycopg.Cursor) -> tuple[int] | None:
         cur.execute(
             "SELECT count FROM dejaview.api_usage WHERE api_key_hash = %s AND day = %s",
             (api_key_hash, bucket),
         )
-        row = cur.fetchone()
-    conn.commit()
+        return cur.fetchone()
+
+    row = run_read(conn, _read)
     return row[0] if row else 0
 
 
