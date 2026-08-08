@@ -41,6 +41,11 @@ TEMPERATURE = float(os.environ.get("BEDROCK_TEMPERATURE", "0"))
 #: How many memories `search_memory` returns by default when the model omits `top_k`.
 DEFAULT_RECALL_TOP_K = int(os.environ.get("DEFAULT_RECALL_TOP_K", "5"))
 
+#: Hard ceiling on `search_memory`'s `top_k` (M6, docs/COCKROACHDB_REVIEW.md robustness
+#: review) — clamps a malformed or adversarial model-supplied value before it ever reaches
+#: the recall query's `LIMIT`, independent of `DEFAULT_RECALL_TOP_K`.
+MAX_RECALL_TOP_K = int(os.environ.get("MAX_RECALL_TOP_K", "20"))
+
 #: Safety margin (PLAN.md §4.2 `time_left > SAFETY_MARGIN`) reserved before a Lambda's
 #: remaining-time budget runs out, so the loop can always checkpoint before being killed.
 SAFETY_MARGIN_SECONDS = float(os.environ.get("AGENT_SAFETY_MARGIN_SECONDS", "10"))

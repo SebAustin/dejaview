@@ -10,14 +10,16 @@ from __future__ import annotations
 
 import pytest
 
+from agent import config
 from agent.tools import (
     APPEND_EVENT,
+    GET_INCIDENT,
     MARK_STATE,
     PROPOSE_DIAGNOSIS,
     PROPOSE_REMEDIATION,
+    SEARCH_MEMORY,
     TERMINAL_RUN_TARGET_STATES,
     TOOL_SPECS,
-    UnknownToolError,
     execute_tool,
 )
 
@@ -108,13 +110,83 @@ def test_mark_state_terminal_flag_matches_target_state(
     assert descriptor.reason == "because"
 
 
-def test_execute_tool_raises_on_unknown_tool_name() -> None:
-    with pytest.raises(UnknownToolError):
-        execute_tool(
-            conn=None,
-            incident_id=_INCIDENT_ID,
-            tool_name="delete_everything",
-            tool_input={},
-            llm_client=None,
-            similarity_threshold=0.75,
-        )
+def test_execute_tool_returns_error_result_on_unknown_tool_name_instead_of_raising() -> None:
+    """C1b: an unknown tool name must not escape as an exception — it becomes an error tool
+    result the model can see and self-correct from, so the run never wedges (C1).
+    """
+    result, descriptor = execute_tool(
+        conn=None,
+        incident_id=_INCIDENT_ID,
+        tool_name="delete_everything",
+        tool_input={},
+        llm_client=None,
+        similarity_threshold=0.75,
+    )
+    assert result["error"] is True
+    assert "delete_everything" in result["message"]
+    assert descriptor.kind == "none"
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "tool_input"),
+    [
+        (APPEND_EVENT, {}),  # missing event_type
+        (APPEND_EVENT, {"event_type": "not_a_real_type"}),  # invalid enum value
+        (PROPOSE_DIAGNOSIS, {}),  # missing text
+        (PROPOSE_DIAGNOSIS, {"text": "   "}),  # blank text
+        (PROPOSE_REMEDIATION, {}),  # missing text
+        (MARK_STATE, {}),  # missing new_state
+        (MARK_STATE, {"new_state": "resolved", "reason": "x"}),  # not model-reachable
+        (SEARCH_MEMORY, {}),  # missing query_text
+        (GET_INCIDENT, {"incident_id": "not-a-uuid"}),  # unparseable UUID
+    ],
+)
+def test_execute_tool_returns_error_result_on_malformed_input_instead_of_raising(
+    tool_name: str, tool_input: dict[str, object]
+) -> None:
+    """C1b: missing required keys / unparseable values never raise a bare KeyError/ValueError
+    out of `execute_tool` — the model gets an error tool result and the loop survives (C1).
+    """
+    result, descriptor = execute_tool(
+        conn=None,
+        incident_id=_INCIDENT_ID,
+        tool_name=tool_name,
+        tool_input=tool_input,
+        llm_client=None,
+        similarity_threshold=0.75,
+    )
+    assert result.get("error") is True
+    assert descriptor.kind == "none"
+
+
+def test_execute_tool_tolerates_a_non_dict_tool_input() -> None:
+    """A model response with a garbled (non-object) tool input must not crash `execute_tool`
+    — it's treated as an empty input, which then fails required-key validation cleanly.
+    """
+    result, descriptor = execute_tool(
+        conn=None,
+        incident_id=_INCIDENT_ID,
+        tool_name=PROPOSE_DIAGNOSIS,
+        tool_input=None,  # type: ignore[arg-type]
+        llm_client=None,
+        similarity_threshold=0.75,
+    )
+    assert result["error"] is True
+    assert descriptor.kind == "none"
+
+
+@pytest.mark.parametrize(
+    ("raw_top_k", "expected"),
+    [
+        (None, config.DEFAULT_RECALL_TOP_K),
+        ("five", config.DEFAULT_RECALL_TOP_K),  # unparseable -> default, never raises (M6)
+        (0, 1),  # clamped up to the floor
+        (-3, 1),
+        (10_000, config.MAX_RECALL_TOP_K),  # clamped down to the ceiling
+        (3, 3),
+    ],
+)
+def test_clamp_top_k_never_raises_and_stays_within_bounds(raw_top_k, expected: int) -> None:
+    from agent.tools import _clamp_top_k
+
+    assert _clamp_top_k(raw_top_k) == expected

@@ -7,6 +7,14 @@ result the model sees, plus a `WriteDescriptor` describing the write the loop sh
 It never writes to the database itself. All DB effects for a step are committed together in
 one transaction by `agent/persist.py::persist_step`, keyed `(run_id, step_index)` — either
 the whole step is durable or none of it is.
+
+**C1b (docs/COCKROACHDB_REVIEW.md robustness review).** `execute_tool` never raises for
+malformed MODEL-supplied input — an unknown tool name, a missing required key, or an
+unparseable value returns an `{"error": ...}` tool result instead, so the model sees its
+mistake and can self-correct on the next turn instead of wedging the whole run (C1). A hard
+raise is reserved for genuine infrastructure failures (a DB error inside `search_memory`'s
+recall or `get_incident`'s lookup, an embedding-call failure) — `agent/loop.py`'s outer
+try/except (C1a) is what turns those into a clean `failed` run rather than a crash.
 """
 
 from __future__ import annotations
@@ -18,6 +26,7 @@ from uuid import UUID
 
 import psycopg
 
+from agent import config
 from memory import incident_store, vector_store
 from memory.event_store import VALID_EVENT_TYPES
 from memory.logging_config import get_logger
@@ -35,9 +44,25 @@ MARK_STATE = "mark_state"
 #: `mitigated` and `resolved` are still valid onward incident states; only the run stops).
 TERMINAL_RUN_TARGET_STATES = frozenset({"awaiting_human", "mitigated", "failed"})
 
+#: Every `new_state` `mark_state`'s Converse schema allows (kept in sync with TOOL_SPECS'
+#: enum below) — validated again at the app layer since Converse's JSON-schema enum is
+#: advisory, not enforced server-side against a hostile/buggy model response.
+_MARK_STATE_ALLOWED_TARGETS = frozenset({"diagnosing", "awaiting_human", "mitigated", "failed"})
+
 
 class UnknownToolError(ValueError):
-    """Raised when the model requests a tool name outside the configured tool suite."""
+    """Raised internally when the model requests a tool name outside the configured tool
+    suite — caught by `execute_tool` and converted into an error tool result (C1b); kept as
+    a public symbol since callers may still want to catch it explicitly around lower-level
+    dispatch.
+    """
+
+
+class ToolInputError(ValueError):
+    """Raised internally for malformed model-supplied tool input (C1b: missing required
+    key, wrong type, unparseable value) — caught by `execute_tool` and converted into an
+    error tool result instead of propagating.
+    """
 
 
 @dataclass(frozen=True, slots=True)
@@ -191,9 +216,44 @@ TOOL_SPECS: list[dict[str, Any]] = [
 ]
 
 
+def _require_str(tool_input: dict[str, Any], key: str) -> str:
+    """A required, non-empty string field — raises `ToolInputError` (caught by
+    `execute_tool`, C1b) rather than the bare `KeyError`/`TypeError` a direct
+    `tool_input[key]` would raise on a missing key or a wrong-typed value.
+    """
+    value = tool_input.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ToolInputError(f"{key!r} is required and must be a non-empty string")
+    return value
+
+
+def _require_one_of(tool_input: dict[str, Any], key: str, allowed: frozenset[str]) -> str:
+    value = _require_str(tool_input, key)
+    if value not in allowed:
+        raise ToolInputError(f"{key!r} must be one of {sorted(allowed)}, got {value!r}")
+    return value
+
+
+def _clamp_top_k(raw: Any) -> int:
+    """Parse and clamp `search_memory`'s `top_k` to `[1, MAX_RECALL_TOP_K]` (M6). Never
+    raises — an omitted or unparseable value falls back to the configured default
+    (`agent.config.DEFAULT_RECALL_TOP_K`, L15) rather than letting an `int('five')`
+    `ValueError` escape (C1b); `top_k` is optional, so "use the sensible default" is a
+    better self-correction than an error round-trip for this particular field.
+    """
+    if raw is None:
+        return config.DEFAULT_RECALL_TOP_K
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        logger.warning("search_memory_top_k_unparseable", raw_top_k=repr(raw))
+        return config.DEFAULT_RECALL_TOP_K
+    return max(1, min(value, config.MAX_RECALL_TOP_K))
+
+
 def _search_memory(conn, llm_client, tool_input: dict[str, Any], similarity_threshold: float):
-    query_text = tool_input["query_text"]
-    top_k = int(tool_input.get("top_k") or 5)
+    query_text = _require_str(tool_input, "query_text")
+    top_k = _clamp_top_k(tool_input.get("top_k"))
     embedding = llm_client.embed(query_text)
 
     # Wall-clock timer around the vector-recall call ONLY (not the embed call) — this is
@@ -231,7 +291,12 @@ def _search_memory(conn, llm_client, tool_input: dict[str, Any], similarity_thre
 
 def _get_incident(conn, incident_id: UUID, tool_input: dict[str, Any]):
     target_id = tool_input.get("incident_id") or str(incident_id)
-    incident = incident_store.get_incident(conn, UUID(str(target_id)))
+    try:
+        parsed_id = UUID(str(target_id))
+    except (TypeError, ValueError, AttributeError) as exc:
+        # A hallucinated/malformed incident id (C1) — self-correctable, not a crash.
+        raise ToolInputError(f"'incident_id' is not a valid UUID: {target_id!r}") from exc
+    incident = incident_store.get_incident(conn, parsed_id)
     if incident is None:
         return {"found": False}, WriteDescriptor(kind="none")
     result = {
@@ -246,6 +311,63 @@ def _get_incident(conn, incident_id: UUID, tool_input: dict[str, Any]):
     return result, WriteDescriptor(kind="none")
 
 
+def _dispatch_tool(
+    conn: psycopg.Connection,
+    *,
+    incident_id: UUID,
+    tool_name: str,
+    tool_input: dict[str, Any],
+    llm_client: Any,
+    similarity_threshold: float,
+) -> tuple[dict[str, Any], WriteDescriptor]:
+    """The actual per-tool logic, split out from `execute_tool` so the latter can wrap this
+    ENTIRE dispatch in one try/except (C1b) instead of duplicating error handling per tool.
+
+    Raises:
+        UnknownToolError: `tool_name` isn't one of the six tools in `TOOL_SPECS`.
+        ToolInputError: `tool_input` is missing a required key or has an unparseable value.
+    """
+    if tool_name == SEARCH_MEMORY:
+        return _search_memory(conn, llm_client, tool_input, similarity_threshold)
+    if tool_name == GET_INCIDENT:
+        return _get_incident(conn, incident_id, tool_input)
+    if tool_name == APPEND_EVENT:
+        event_type = _require_one_of(tool_input, "event_type", VALID_EVENT_TYPES)
+        payload = tool_input.get("payload") or {}
+        if not isinstance(payload, dict):
+            raise ToolInputError("'payload' must be an object")
+        return {"accepted": True}, WriteDescriptor(
+            kind="event", event_type=event_type, payload=payload
+        )
+    if tool_name == PROPOSE_DIAGNOSIS:
+        payload = {
+            "kind": "diagnosis",
+            "text": _require_str(tool_input, "text"),
+            "cited_memory_ids": tool_input.get("cited_memory_ids") or [],
+            "confidence": tool_input.get("confidence"),
+        }
+        return {"accepted": True}, WriteDescriptor(
+            kind="event", event_type="agent_message", payload=payload
+        )
+    if tool_name == PROPOSE_REMEDIATION:
+        payload = {
+            "kind": "remediation",
+            "text": _require_str(tool_input, "text"),
+            "cited_memory_ids": tool_input.get("cited_memory_ids") or [],
+        }
+        return {"accepted": True}, WriteDescriptor(
+            kind="event", event_type="agent_message", payload=payload
+        )
+    if tool_name == MARK_STATE:
+        new_state = _require_one_of(tool_input, "new_state", _MARK_STATE_ALLOWED_TARGETS)
+        reason = tool_input.get("reason", "")
+        terminal = new_state in TERMINAL_RUN_TARGET_STATES
+        return {"accepted": True, "new_state": new_state}, WriteDescriptor(
+            kind="state_change", target_state=new_state, terminal=terminal, reason=reason
+        )
+    raise UnknownToolError(f"unknown tool: {tool_name!r}")
+
+
 def execute_tool(
     conn: psycopg.Connection,
     *,
@@ -257,46 +379,32 @@ def execute_tool(
 ) -> tuple[dict[str, Any], WriteDescriptor]:
     """Execute one tool call: reads only, returns `(result_for_model, write_descriptor)`.
 
-    Raises:
-        UnknownToolError: `tool_name` isn't one of the six tools in `TOOL_SPECS`.
+    C1b (docs/COCKROACHDB_REVIEW.md robustness review): an unknown `tool_name` or malformed
+    `tool_input` (missing required key, wrong type, unparseable value) does NOT raise —
+    instead this returns an `{"error": True, "message": ...}` tool result the model sees on
+    its next turn, so it can self-correct instead of permanently wedging the run (C1). Only
+    a genuine infrastructure failure (a DB error from `search_memory`/`get_incident`, an
+    `llm_client.embed` failure) propagates as a real exception, for `agent/loop.py`'s outer
+    try/except (C1a) to turn into a clean `failed` run.
     """
-    if tool_name == SEARCH_MEMORY:
-        return _search_memory(conn, llm_client, tool_input, similarity_threshold)
-    if tool_name == GET_INCIDENT:
-        return _get_incident(conn, incident_id, tool_input)
-    if tool_name == APPEND_EVENT:
-        event_type = tool_input["event_type"]
-        payload = tool_input.get("payload") or {}
-        return {"accepted": True}, WriteDescriptor(
-            kind="event", event_type=event_type, payload=payload
+    safe_input = tool_input if isinstance(tool_input, dict) else {}
+    try:
+        return _dispatch_tool(
+            conn,
+            incident_id=incident_id,
+            tool_name=tool_name,
+            tool_input=safe_input,
+            llm_client=llm_client,
+            similarity_threshold=similarity_threshold,
         )
-    if tool_name == PROPOSE_DIAGNOSIS:
-        payload = {
-            "kind": "diagnosis",
-            "text": tool_input["text"],
-            "cited_memory_ids": tool_input.get("cited_memory_ids", []),
-            "confidence": tool_input.get("confidence"),
-        }
-        return {"accepted": True}, WriteDescriptor(
-            kind="event", event_type="agent_message", payload=payload
+    except (UnknownToolError, ToolInputError) as exc:
+        logger.warning(
+            "tool_input_rejected",
+            tool_name=tool_name,
+            exception_type=type(exc).__name__,
+            error=str(exc),
         )
-    if tool_name == PROPOSE_REMEDIATION:
-        payload = {
-            "kind": "remediation",
-            "text": tool_input["text"],
-            "cited_memory_ids": tool_input.get("cited_memory_ids", []),
-        }
-        return {"accepted": True}, WriteDescriptor(
-            kind="event", event_type="agent_message", payload=payload
-        )
-    if tool_name == MARK_STATE:
-        new_state = tool_input["new_state"]
-        reason = tool_input.get("reason", "")
-        terminal = new_state in TERMINAL_RUN_TARGET_STATES
-        return {"accepted": True, "new_state": new_state}, WriteDescriptor(
-            kind="state_change", target_state=new_state, terminal=terminal, reason=reason
-        )
-    raise UnknownToolError(f"unknown tool: {tool_name!r}")
+        return {"error": True, "message": str(exc)}, WriteDescriptor(kind="none")
 
 
 __all__ = [
@@ -308,6 +416,7 @@ __all__ = [
     "SEARCH_MEMORY",
     "TERMINAL_RUN_TARGET_STATES",
     "TOOL_SPECS",
+    "ToolInputError",
     "UnknownToolError",
     "WriteDescriptor",
     "execute_tool",
