@@ -169,6 +169,22 @@ Resources:
       Timeout: 900 # full 15-minute Lambda cap; loop checkpoints + self-continues before this (SAFETY_MARGIN_SECONDS)
       ReservedConcurrentExecutions: !Ref ReservedConcurrencyAgent
       Role: !GetAtt AgentFunctionRole.Arn
+      # H4 (docs/COCKROACHDB_REVIEW.md robustness review): this function is invoked ONLY
+      # asynchronously (the api Lambda's Invoke and its own self-invoke continuation), so
+      # without this it inherits Lambda's async-invoke defaults — 2 retries, no DLQ. Every
+      # unrecoverable failure (post-C1, a run that legitimately checkpointed itself `failed`
+      # and released its lease, or a failure so severe even that checkpoint didn't land) was
+      # silently discarded after burning up to 3x identical Bedrock spend on the SAME
+      # deterministic crash. `MaximumRetryAttempts: 0` — a lease-guarded, checkpointed
+      # failure gains nothing from an async retry (C1 already makes the checkpoint terminal,
+      # not transient) — and every failed invocation now lands in `AgentFunctionDlq` for
+      # forensics instead of vanishing into a CloudWatch line.
+      EventInvokeConfig:
+        MaximumRetryAttempts: 0
+        DestinationConfig:
+          OnFailure:
+            Type: SQS
+            Destination: !GetAtt AgentFunctionDlq.Arn
       Environment:
         Variables:
           DATABASE_URL: !Sub "{{resolve:ssm-secure:/dejaview/${Stage}/database_url:${DatabaseUrlSsmParameterVersion}}}"
@@ -182,6 +198,7 @@ Resources:
           BEDROCK_MAX_TOKENS: "1024"
           BEDROCK_TEMPERATURE: "0"
           DEFAULT_RECALL_TOP_K: "5"
+          MAX_RECALL_TOP_K: "20" # M6 — hard ceiling on a model-supplied search_memory top_k
           SIMILARITY_THRESHOLD: "0.75"
           AGENT_SAFETY_MARGIN_SECONDS: "10"
           # NOTE: AWS_REGION is deliberately NOT set here — it's a Lambda-reserved env var
@@ -258,6 +275,76 @@ Resources:
                 Effect: Allow
                 Action: lambda:InvokeFunction
                 Resource: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:dejaview-agent-${Stage}"
+        - PolicyName: dejaview-agent-dlq-delivery
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # H4: lets Lambda's async-invoke failure path deliver to the DLQ below. A
+              # custom (not SAM-auto-generated) Role doesn't automatically get SAM's
+              # DestinationConfig permission injection, so this is explicit — single named
+              # queue ARN, no wildcard.
+              - Sid: DeliverFailedInvocationsToDlq
+                Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt AgentFunctionDlq.Arn
+
+  # ---------------------------------------------------------------------------------------
+  # H4 (docs/COCKROACHDB_REVIEW.md robustness review): DLQ + depth alarm for AgentFunction's
+  # async-invoke failure destination — see AgentFunction.EventInvokeConfig above. A message
+  # landing here means a run checkpointed itself `failed` (C1) or, worse, failed so hard even
+  # that checkpoint didn't land; either way it needs a human look, not a silent retry storm.
+  # ---------------------------------------------------------------------------------------
+  AgentFunctionDlq:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub dejaview-agent-dlq-${Stage}
+      MessageRetentionPeriod: 1209600 # 14 days (SQS max) — a generous forensic window for a demo
+      SqsManagedSseEnabled: true
+
+  AgentFunctionDlqPolicy:
+    Type: AWS::SQS::QueuePolicy
+    Properties:
+      Queues: [!Ref AgentFunctionDlq]
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowAgentFunctionDlqDelivery
+            Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sqs:SendMessage
+            Resource: !GetAtt AgentFunctionDlq.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !Sub "arn:${AWS::Partition}:lambda:${AWS::Region}:${AWS::AccountId}:function:dejaview-agent-${Stage}"
+
+  OpsAlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub dejaview-ops-alerts-${Stage}
+      Subscription:
+        - Protocol: email
+          Endpoint: !Ref BudgetNotificationEmail
+
+  AgentFunctionDlqDepthAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Properties:
+      AlarmName: !Sub dejaview-agent-dlq-depth-${Stage}
+      AlarmDescription: >-
+        A poison agent run landed in the DLQ (H4) — the agent Lambda failed an async
+        invocation and gave up (MaximumRetryAttempts: 0). Investigate the run in
+        agent_run_steps/incident_events before it's assumed the demo is healthy.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions:
+        - Name: QueueName
+          Value: !GetAtt AgentFunctionDlq.QueueName
+      Statistic: Maximum
+      Period: 300
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OpsAlertsTopic]
 
   # ---------------------------------------------------------------------------------------
   # web/ — static React dashboard (PLAN.md §2.4: S3 + CloudFront, OAC-restricted bucket, no
@@ -409,6 +496,9 @@ Outputs:
   AgentFunctionArn:
     Description: Agent-loop Lambda ARN (async-invoked only; not public).
     Value: !GetAtt AgentFunction.Arn
+  AgentFunctionDlqUrl:
+    Description: H4 — the agent Lambda's async-invoke failure destination; a non-empty queue means a run failed and gave up (paired with AgentFunctionDlqDepthAlarm).
+    Value: !Ref AgentFunctionDlq
   WebBucketName:
     Description: S3 bucket for the built dashboard; target of `aws s3 sync web/dist s3://<this>`.
     Value: !Ref WebBucket
