@@ -106,7 +106,7 @@ def route(
         )
         return build_response(exc.status_code, {"error": exc.message})
     except InvalidTransitionError as exc:
-        # H5 (docs/COCKROACHDB_REVIEW.md robustness review): build an explicit, friendly
+        # H5 (SECURITY.md §8 robustness review): build an explicit, friendly
         # message from the exception's OWN `current`/`target` attributes rather than
         # forwarding `str(exc)`'s raw internal wording — still names the current state (so a
         # human/dashboard sees exactly why the action 409'd), just not as "leaked Python
@@ -123,7 +123,7 @@ def route(
         # it, and a genuine "this id doesn't exist" case is a 404, not a 422 (M7).
         return build_response(NotFoundError(str(exc)).status_code, {"error": str(exc)})
     except IncidentValidationError as exc:
-        # M7 (docs/COCKROACHDB_REVIEW.md robustness review): bad input shape (invalid
+        # M7 (SECURITY.md §8 robustness review): bad input shape (invalid
         # severity, empty title, non-positive limit, ...) is a 422, never a 404 — the old
         # blanket "any ValidationError -> 404" mapping made unrelated validation failures
         # masquerade as "not found".

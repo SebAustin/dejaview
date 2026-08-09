@@ -122,7 +122,7 @@ def test_run_in_txn_rolls_back_on_non_psycopg_exception_mid_fn() -> None:
     assert conn.commits == 0
 
 
-# --- run_read (M10, docs/COCKROACHDB_REVIEW.md robustness review) -----------------------
+# --- run_read (M10, SECURITY.md §8 robustness review) -----------------------
 
 
 def test_run_read_commits_on_success() -> None:

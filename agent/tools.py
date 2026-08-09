@@ -8,7 +8,7 @@ It never writes to the database itself. All DB effects for a step are committed 
 one transaction by `agent/persist.py::persist_step`, keyed `(run_id, step_index)` — either
 the whole step is durable or none of it is.
 
-**C1b (docs/COCKROACHDB_REVIEW.md robustness review).** `execute_tool` never raises for
+**C1b (SECURITY.md §8 robustness review).** `execute_tool` never raises for
 malformed MODEL-supplied input — an unknown tool name, a tool withheld from this run's
 `toolConfig` (`allowed_tool_names`), a missing required key, or an unparseable value returns
 an `{"error": ...}` tool result instead, so the model sees its mistake and can self-correct
@@ -399,7 +399,7 @@ def execute_tool(
 ) -> tuple[dict[str, Any], WriteDescriptor]:
     """Execute one tool call: reads only, returns `(result_for_model, write_descriptor)`.
 
-    C1b (docs/COCKROACHDB_REVIEW.md robustness review): an unknown `tool_name` or malformed
+    C1b (SECURITY.md §8 robustness review): an unknown `tool_name` or malformed
     `tool_input` (missing required key, wrong type, unparseable value) does NOT raise —
     instead this returns an `{"error": True, "message": ...}` tool result the model sees on
     its next turn, so it can self-correct instead of permanently wedging the run (C1). Only

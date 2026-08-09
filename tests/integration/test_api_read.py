@@ -123,7 +123,7 @@ def test_get_incident_detail_returns_frontend_aligned_shape(db_conn: psycopg.Con
         assert key in body
 
 
-# --- M7 (docs/COCKROACHDB_REVIEW.md robustness review): `?limit=` validation ------------
+# --- M7 (SECURITY.md §8 robustness review): `?limit=` validation ------------
 
 
 def test_list_incidents_rejects_a_non_integer_limit_with_400_not_500(

@@ -239,7 +239,7 @@ def test_apply_fix_returns_404_for_unknown_incident(db_conn: psycopg.Connection)
     assert response["statusCode"] == 404
 
 
-# --- H5 (docs/COCKROACHDB_REVIEW.md robustness review): abandon — a human's escape hatch
+# --- H5 (SECURITY.md §8 robustness review): abandon — a human's escape hatch
 # --- for a run wedged in a non-terminal state.
 
 

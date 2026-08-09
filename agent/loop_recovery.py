@@ -38,7 +38,7 @@ def lease_lost_outcome(
     step_index: int,
     invoke_continuation: Callable[[UUID], None] | None,
 ) -> LoopOutcome:
-    """H2 (docs/COCKROACHDB_REVIEW.md robustness review): build the `LoopOutcome` for ANY
+    """H2 (SECURITY.md §8 robustness review): build the `LoopOutcome` for ANY
     lease-lost detection — whether a failed `renew_lease` or a `persist.LeaseLostError` from
     the fenced commit — and always call `invoke_continuation` first. This is safe even when
     no other container ever actually took the lease (the common case a slow Bedrock call

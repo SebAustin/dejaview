@@ -187,7 +187,7 @@ def run_agent_loop(
         model_input = {"messages": messages}
         model_output = {"content": resp.content, "stop_reason": resp.stop_reason}
 
-        # H2 (docs/COCKROACHDB_REVIEW.md robustness review): renew the lease AFTER Converse
+        # H2 (SECURITY.md §8 robustness review): renew the lease AFTER Converse
         # returns and BEFORE persist_step, not before the (potentially slow) Converse call —
         # renewing before Converse meant a slow call could eat most/all of the lease budget,
         # leaving persist_step's fence to reject a step NO OTHER holder ever contested. This

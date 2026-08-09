@@ -22,7 +22,7 @@ from api.serialization import to_jsonable
 from memory import event_store, incident_store, resolution_store, run_step_store, run_store
 
 _DEFAULT_LIST_LIMIT = 50
-#: M7 (docs/COCKROACHDB_REVIEW.md robustness review): a hard ceiling on `?limit=` so a
+#: M7 (SECURITY.md §8 robustness review): a hard ceiling on `?limit=` so a
 #: careless/hostile huge value can't force an unbounded table scan + sort.
 _MAX_LIST_LIMIT = 500
 

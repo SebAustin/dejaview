@@ -20,7 +20,7 @@ from memory.vector_store import EMBEDDING_DIM
 
 logger = get_logger(__name__)
 
-#: M8 (docs/COCKROACHDB_REVIEW.md robustness review): bound a single Bedrock call's
+#: M8 (SECURITY.md §8 robustness review): bound a single Bedrock call's
 #: worst-case wall-clock time so it can never silently run past the run lease it executes
 #: under. `agent/loop.py` renews the lease AFTER a Converse call returns (H2), so the call
 #: itself — connect + read + botocore's own internal retries — must fit comfortably inside

@@ -26,7 +26,7 @@ from memory.run_store import advance_step_cur
 
 class PersistStepIntegrityError(RuntimeError):
     """Raised when an event write silently no-oped on a FRESH step commit (H3,
-    docs/COCKROACHDB_REVIEW.md robustness review).
+    SECURITY.md §8 robustness review).
 
     A no-op `ON CONFLICT DO NOTHING` insert is only legitimate when it's a REPLAY of an
     already-committed step (`insert_run_step_cur` also returns `None` in that case, since

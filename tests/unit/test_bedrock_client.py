@@ -1,4 +1,4 @@
-"""Unit tests for `agent.bedrock_client` (M8, docs/COCKROACHDB_REVIEW.md robustness review).
+"""Unit tests for `agent.bedrock_client` (M8, SECURITY.md §8 robustness review).
 
 No live AWS credentials or network access: `BedrockLLMClient._client` is set directly to a
 small stub exposing `invoke_model`/`converse`, bypassing `boto3.client(...)` entirely — the

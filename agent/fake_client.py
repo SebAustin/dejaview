@@ -130,7 +130,7 @@ class FakeLLMClient:
         #: If set, EVERY `embed()` call raises this exception instead of returning a vector
         #: — simulates a genuine, catchable Bedrock/Titan failure (as opposed to
         #: `crash_after`'s "the whole container died" simulation), for C1a robustness tests
-        #: (docs/COCKROACHDB_REVIEW.md robustness review: "a Bedrock exception raised
+        #: (SECURITY.md §8 robustness review: "a Bedrock exception raised
         #: mid-loop must end the run `failed`, not wedge it `running`").
         self.raise_on_embed = raise_on_embed
         self._lock = threading.Lock()
