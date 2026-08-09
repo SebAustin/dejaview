@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import type { FormEvent, KeyboardEvent } from "react";
+import "../ui/modal.css";
 import "./resolve-modal.css";
 
 const MIN_NOTE_LENGTH = 10;
@@ -68,15 +69,15 @@ export function ResolveModal({ onClose, onSubmit }: ResolveModalProps) {
   }
 
   return (
-    <div className="resolve-modal-backdrop" onKeyDown={handleKeyDown}>
+    <div className="modal-backdrop" onKeyDown={handleKeyDown}>
       <div
-        className="resolve-modal"
+        className="modal"
         role="dialog"
         aria-modal="true"
         aria-labelledby="resolve-modal-title"
         ref={dialogRef}
       >
-        <h2 id="resolve-modal-title" className="resolve-modal__title">
+        <h2 id="resolve-modal-title" className="modal__title">
           Resolve with notes
         </h2>
         <form onSubmit={handleSubmit} style={{ display: "flex", flexDirection: "column", gap: "var(--space-4)" }}>
@@ -94,14 +95,14 @@ export function ResolveModal({ onClose, onSubmit }: ResolveModalProps) {
               required
               minLength={MIN_NOTE_LENGTH}
             />
-            {validationError && <p className="resolve-modal__error">{validationError}</p>}
+            {validationError && <p className="modal__error">{validationError}</p>}
           </div>
           <p className="resolve-modal__confirmation">
             This resolution will be saved as a new memory — future similar incidents will be able
             to recall it.
           </p>
-          {submitError && <p className="resolve-modal__error">{submitError}</p>}
-          <div className="resolve-modal__actions">
+          {submitError && <p className="modal__error">{submitError}</p>}
+          <div className="modal__actions">
             <button
               type="button"
               className="action-button action-button--ghost"

@@ -63,6 +63,54 @@ describe("mockClient", () => {
     await expect(mockClient.getIncident("this-id-does-not-exist")).rejects.toBeInstanceOf(ApiError);
   });
 
+  test("abandonIncident force-transitions a non-terminal incident to stale (H5 robustness review)", async () => {
+    const created = await mockClient.createIncident({
+      service: "test-svc-abandon",
+      severity: "sev3",
+      title: "Wedged triage",
+      description: "Agent run never made progress.",
+    });
+    const response = await mockClient.abandonIncident(created.incident_id, {
+      reason: "Agent loop got wedged, giving up on this run.",
+    });
+    expect(response.incident.state).toBe("stale");
+  });
+
+  test("abandonIncident works with no payload at all (reason is optional)", async () => {
+    const created = await mockClient.createIncident({
+      service: "test-svc-abandon-2",
+      severity: "sev4",
+      title: "Another wedged triage",
+      description: "Also never made progress.",
+    });
+    const response = await mockClient.abandonIncident(created.incident_id);
+    expect(response.incident.state).toBe("stale");
+  });
+
+  test("abandonIncident 409s with the server-shaped message when the incident is already terminal", async () => {
+    // The billing fixture is seeded `mitigated`; resolve it first to reach a genuinely
+    // terminal state, then abandon must reject instead of silently no-op-ing.
+    const resolved = await mockClient.resolveIncident(staticFixtures.incidentBillingMitigated.id, {
+      resolution_text: "Restarted the invoice worker with a memory cap.",
+    });
+    expect(resolved.incident.state).toBe("resolved");
+
+    await expect(
+      mockClient.abandonIncident(staticFixtures.incidentBillingMitigated.id),
+    ).rejects.toMatchObject({
+      status: 409,
+      retryable: false,
+      message: "incident is currently 'resolved'; it cannot be transitioned to 'stale' from there",
+    });
+  });
+
+  test("abandonIncident on an unknown id throws a non-retryable 404 ApiError", async () => {
+    await expect(mockClient.abandonIncident("this-id-does-not-exist")).rejects.toMatchObject({
+      status: 404,
+      retryable: false,
+    });
+  });
+
   test("getIncident deep-links to incident B by fast-forwarding its spawn (HARD fix: no infinite loading/degraded state on a direct page load)", async () => {
     // Regression test: a full page load directly on `/incidents/incident-b-checkout-pool-live`
     // must not race the mock demo script's 2s scheduled spawn. `getIncident` must synchronously

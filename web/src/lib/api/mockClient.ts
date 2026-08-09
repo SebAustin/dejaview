@@ -8,6 +8,8 @@ import {
 } from "./mockFixtures";
 import { ApiError } from "./types";
 import type {
+  AbandonIncidentPayload,
+  AbandonIncidentResponse,
   AgentRun,
   CreateIncidentPayload,
   CreateIncidentResponse,
@@ -391,5 +393,35 @@ export const mockClient: DejaViewApiClient = {
         created_at: new Date().toISOString(),
       },
     };
+  },
+
+  abandonIncident: async (
+    id: string,
+    payload?: AbandonIncidentPayload,
+  ): Promise<AbandonIncidentResponse> => {
+    const incident = store.incidents.get(id);
+    if (!incident) throw new ApiError(`Incident not found: ${id}`, 404, false);
+
+    // Mirrors `api/router.py`'s `InvalidTransitionError` -> 409 handling exactly (H5): a
+    // self-transition (already `stale`) is always an allowed no-op; any other terminal state
+    // (`resolved`/`failed`) can't reach `stale` and 409s with the same message shape the real
+    // backend sends.
+    if (!isValidTransition(incident.state, "stale")) {
+      throw new ApiError(
+        `incident is currently '${incident.state}'; it cannot be transitioned to 'stale' from there`,
+        409,
+        false,
+      );
+    }
+
+    setState(id, "stale");
+    pushEvent(id, {
+      run_id: null,
+      step_index: null,
+      event_type: "human_action",
+      payload: { actor: "demo-op", action: "Abandoned", reason: payload?.reason ?? null },
+      created_at: new Date().toISOString(),
+    });
+    return { incident: requireDetail(id).incident };
   },
 };

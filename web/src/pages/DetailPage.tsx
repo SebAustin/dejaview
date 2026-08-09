@@ -5,6 +5,7 @@ import { useAutoFocusHeading } from "../lib/hooks/useAutoFocusHeading";
 import { useMediaQuery } from "../lib/hooks/useMediaQuery";
 import { usePolling } from "../lib/hooks/usePolling";
 import { useReportPollingStatus } from "../lib/hooks/useReportPollingStatus";
+import { AbandonModal } from "../components/incident-detail/AbandonModal";
 import { ActionBar } from "../components/incident-detail/ActionBar";
 import { DetailHeader } from "../components/incident-detail/DetailHeader";
 import { DiagnosisCard } from "../components/incident-detail/DiagnosisCard";
@@ -22,9 +23,11 @@ export function DetailPage() {
   const headingRef = useAutoFocusHeading<HTMLHeadingElement>();
   const isDesktop = useMediaQuery(DESKTOP_QUERY);
   const [isResolveOpen, setIsResolveOpen] = useState(false);
+  const [isAbandonOpen, setIsAbandonOpen] = useState(false);
   const [isSummaryExpanded, setIsSummaryExpanded] = useState(false);
   const [isSubmittingAction, setIsSubmittingAction] = useState(false);
   const resolveButtonRef = useRef<HTMLButtonElement>(null);
+  const abandonButtonRef = useRef<HTMLButtonElement>(null);
 
   const { data, error, refetch } = usePolling(() => {
     if (!id) return Promise.reject(new Error("Missing incident id"));
@@ -115,7 +118,9 @@ export function DetailPage() {
         onAcknowledge={() => void runAction(() => api.acknowledgeIncident(id))}
         onApplyFix={() => void runAction(() => api.applySuggestedFix(id))}
         onOpenResolveModal={() => setIsResolveOpen(true)}
+        onOpenAbandonModal={() => setIsAbandonOpen(true)}
         resolveButtonRef={resolveButtonRef}
+        abandonButtonRef={abandonButtonRef}
       />
 
       {isResolveOpen && (
@@ -129,6 +134,21 @@ export function DetailPage() {
             refetch();
             setIsResolveOpen(false);
             resolveButtonRef.current?.focus();
+          }}
+        />
+      )}
+
+      {isAbandonOpen && (
+        <AbandonModal
+          onClose={() => {
+            setIsAbandonOpen(false);
+            abandonButtonRef.current?.focus();
+          }}
+          onConfirm={async (reason) => {
+            await api.abandonIncident(id, { reason });
+            refetch();
+            setIsAbandonOpen(false);
+            abandonButtonRef.current?.focus();
           }}
         />
       )}

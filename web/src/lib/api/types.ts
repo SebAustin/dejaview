@@ -151,6 +151,19 @@ export interface ResolveIncidentResponse {
   };
 }
 
+/** Matches `api/schemas.py::AbandonRequest` exactly — the field is `reason`, not `note` (the
+ * two are easy to confuse: `AcknowledgeRequest` above uses `note` for the same "optional free
+ * text" shape, `AbandonRequest` doesn't). Both optional, max 2000 chars. */
+export interface AbandonIncidentPayload {
+  reason?: string;
+}
+
+/** Matches `api/actions.py::handle_abandon_incident`'s real `200` body exactly — just the
+ * force-transitioned incident, no event/resolution payload. */
+export interface AbandonIncidentResponse {
+  incident: Incident;
+}
+
 /** Thrown by the API client on non-2xx responses or network failure; the polling hook and
  * degraded banner key off `retryable`. */
 export class ApiError extends Error {
@@ -181,4 +194,13 @@ export interface DejaViewApiClient {
     id: string,
     payload: ResolveIncidentPayload,
   ) => Promise<ResolveIncidentResponse>;
+  /** Matches `api/actions.py::handle_abandon_incident` (H5, docs/COCKROACHDB_REVIEW.md
+   * robustness review) — a human's escape hatch for an incident stuck in a non-terminal
+   * state (a wedged agent run, an abandoned triage). Force-transitions to `stale`. Rejects
+   * with a 409 `ApiError` (via {@link ApiError.status}) if the incident is already terminal
+   * (`resolved`/`failed`/`stale`). */
+  abandonIncident: (
+    id: string,
+    payload?: AbandonIncidentPayload,
+  ) => Promise<AbandonIncidentResponse>;
 }

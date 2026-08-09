@@ -17,6 +17,12 @@
   gap: var(--space-3);
 }
 
+.action-bar__right {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+}
+
 .action-button {
   min-height: var(--target-min);
   padding-inline: var(--space-5);
@@ -61,4 +67,32 @@
 .action-button--success {
   background: var(--color-success);
   color: #04140f;
+}
+
+.action-button--danger {
+  background: var(--color-danger);
+  color: #1a0508;
+}
+
+/* Abandon: a deliberately quiet, low-emphasis escape hatch — visually subordinate to
+   Acknowledge/Apply Fix/Resolve (it's a last resort, not a happy path). No border, muted
+   tertiary text at rest; hover shifts to the danger hue rather than the shared brightness-lift
+   + translate every other `.action-button` gets, so it never reads as "another primary CTA". */
+.action-button--ghost-danger {
+  background: transparent;
+  border-color: transparent;
+  color: var(--color-text-tertiary);
+  font-weight: 500;
+}
+
+.action-button--ghost-danger:hover:not(:disabled) {
+  filter: none;
+  transform: none;
+  color: var(--color-danger);
+  border-color: var(--color-border-interactive);
+}
+
+.action-button--ghost-danger:active:not(:disabled) {
+  filter: none;
+  color: var(--color-danger);
 }

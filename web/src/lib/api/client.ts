@@ -1,4 +1,6 @@
 import type {
+  AbandonIncidentPayload,
+  AbandonIncidentResponse,
   CreateIncidentPayload,
   CreateIncidentResponse,
   DejaViewApiClient,
@@ -45,8 +47,12 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     const retryable = response.status >= 500 || response.status === 429;
     let detail = response.statusText;
     try {
-      const body = (await response.json()) as { detail?: string; message?: string };
-      detail = body.detail ?? body.message ?? detail;
+      // `api/router.py::build_response` — every error response body the backend actually
+      // sends is `{"error": "..."}` (plus `current_state` on a 409 transition conflict);
+      // `detail`/`message` are defensive fallbacks only, kept in case a future revision of
+      // the API (or a proxy in front of it) uses a different envelope.
+      const body = (await response.json()) as { error?: string; detail?: string; message?: string };
+      detail = body.error ?? body.detail ?? body.message ?? detail;
     } catch {
       // Non-JSON error body: fall back to statusText.
     }
@@ -87,5 +93,11 @@ export const apiClient: DejaViewApiClient = {
     request<ResolveIncidentResponse>(`/incidents/${encodeURIComponent(id)}/resolve`, {
       method: "POST",
       body: JSON.stringify(payload),
+    }),
+
+  abandonIncident: (id, payload?: AbandonIncidentPayload) =>
+    request<AbandonIncidentResponse>(`/incidents/${encodeURIComponent(id)}/abandon`, {
+      method: "POST",
+      body: JSON.stringify({ reason: payload?.reason ?? null }),
     }),
 };
