@@ -45,7 +45,7 @@ class ValidationError(ValueError):
 
 class IncidentNotFoundError(ValidationError):
     """Raised when a referenced incident id doesn't exist — a distinct case from a bad
-    input shape (M7, docs/COCKROACHDB_REVIEW.md robustness review). Subclasses
+    input shape (M7, SECURITY.md §8 robustness review). Subclasses
     `ValidationError` so existing `except ValidationError` call sites keep working, but lets
     `api/router.py` map THIS specific case to 404 while other `ValidationError`s (bad
     severity, empty title, non-positive limit, ...) correctly map to 422 instead of both

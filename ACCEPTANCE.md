@@ -10,12 +10,13 @@ by the orchestrator (not just taken on a subagent's word) as of this writing.
 |---|---|
 | Plan loop | **PASS**, 94/100, 2 iterations ([PLAN.md](PLAN.md) revision log) |
 | Build & verify loop | **SOLID**, 97/100, 1 iteration (solution-verifier, independently re-run) |
-| Security audit | 0 Critical, 0 open High in code; 1 High deploy-gated ([SECURITY.md](SECURITY.md)) |
+| Security audit (STRIDE) | 0 Critical, 0 open High in code; 1 High deploy-gated (F2, [SECURITY.md](SECURITY.md)) |
+| Robustness review (2nd pass) | 1 Critical + 4 High + 4 Medium + 1 Low — **all found and fixed** ([SECURITY.md §8](SECURITY.md)) |
 | CockroachDB expert review | 6 findings (0 Critical/High), 3 applied ([docs/COCKROACHDB_REVIEW.md](docs/COCKROACHDB_REVIEW.md)) |
 | Deployment | **Prepared, not executed** — gated on user go-ahead + pending cloud access |
-| Docs | Complete (README, ARCHITECTURE, ADRs, DEVPOST, VIDEO_SCRIPT, runbook, API reference) |
+| Docs | Complete (README, ARCHITECTURE, ADRs, DEVPOST, VIDEO_SCRIPT, runbook, API reference, SECURITY) |
 
-25 commits on `main`. No remote configured yet (local-only repo).
+42 commits on `main`. No remote configured yet (local-only repo).
 
 ## Success criteria (REQUIREMENTS.md)
 
@@ -25,9 +26,9 @@ by the orchestrator (not just taken on a subagent's word) as of this writing.
 | SC-2 | Vector index used, not full scan | ✅ **PASS** | `tests/integration/test_vector_index.py` asserts `vector search` plan node. Independently re-verified live by both the orchestrator and the CockroachDB Agent Skills review. |
 | SC-3 | ≥2 CockroachDB tools evidenced | ✅ **PASS** | Distributed Vector Indexing (production path) + Agent Skills Repo (`docs/COCKROACHDB_REVIEW.md`, substantive, live-verified). `ccloud` CLI and Managed MCP Server not used — honestly reported in README/DEVPOST, not padded. |
 | SC-4 | Deployed URL live | ❌ **NOT MET** | Deployment prepared (`infra/template.yaml` validated, `sam build` succeeds) but not executed — gated on user go-ahead and pending CockroachDB Cloud + Bedrock Anthropic access. See "Deferred" below. |
-| SC-5 | Lint + tests + coverage gate | ✅ **PASS** | `make ci`: 232 tests, 86.53% coverage (gate 80%), ruff clean, pip-audit clean. Re-run independently by the orchestrator, not just reported. |
+| SC-5 | Lint + tests + coverage gate | ✅ **PASS** | `make ci`: 292 tests, 89.17% coverage (gate 80%), ruff clean, pip-audit clean. Re-run independently by the orchestrator, not just reported. |
 | SC-6 | Resumability demonstrated | ✅ **PASS** | `tests/integration/test_resumability.py` (mid-run crash, zero duplicate side-effects) + `test_persist_step.py`'s new lease-fencing test (stale holder rejected after reclaim). Both re-verified passing after the fencing fix. |
-| SC-7 | CI green on `main` | ⚠️ **UNVERIFIABLE HERE** | No git remote configured — no GitHub Actions run exists to inspect. `make ci` (the local equivalent of the workflow) is green. |
+| SC-7 | CI green on `main` | ⚠️ **UNVERIFIABLE HERE** | No git remote configured — no GitHub Actions run exists to inspect. `make ci` (the local equivalent of the workflow) is green, including the now-added `web`/`security`/`secrets` jobs re-run locally (`npm ci && npx tsc -b --noEmit && npm run lint && npm run test && npm run build`, `npm audit --omit=dev`). |
 | SC-8 | License at repo root | ✅ **PASS** | `LICENSE`, MIT, visible at root. |
 | SC-9 | README documents tool/service usage | ✅ **PASS** | README.md's checklist tables, corrected to reflect 2-of-4 CockroachDB tools and the current (fixed) security-finding statuses. |
 
@@ -36,15 +37,37 @@ by the orchestrator (not just taken on a subagent's word) as of this writing.
 ## What's built and verified (local-first, cloud-deployable)
 
 - Full memory layer (7 tables, vector index, transactional retry, idempotency keys) against a
-  real local CockroachDB — 232 tests, 86.53% coverage.
+  real local CockroachDB — 292 tests, 89.17% coverage.
 - Step-checkpointed, lease-fenced, resumable Bedrock Converse agent loop — kill/resume and
   concurrent-delivery correctness both proven under real fault injection, not just happy-path.
+  A second, later robustness pass closed a class of failure-recovery gaps (a non-lease
+  exception could wedge a run in `running` forever; a lease-renewal race; a parallel-tool-use
+  event collision; no DLQ on the agent Lambda; no human rescue path) — 1 Critical + 4 High + 4
+  Medium + 1 Low, all found and fixed, see [SECURITY.md §8](SECURITY.md).
 - Ingest/read/action API, chaos simulator, seed corpus, and the exact SC-1 demo scenario,
   reproduced live twice by the orchestrator against a real local stack (dashboard included).
+- **A memory-vs-no-memory baseline comparison is now automated** (`chaos/baseline.py`,
+  `make baseline`) — PLAN.md §12 designed this comparison but it was listed as deferred in an
+  earlier version of this record; it is no longer deferred. It runs the exact same incident
+  through the real agent loop twice against the same seeded CockroachDB, with `search_memory`
+  genuinely withheld from the model's `toolConfig` in the control arm (`agent.loop.run_agent_loop`'s
+  new `tool_names` parameter, not just a fake client choosing not to call it — defense in
+  depth also rejects a withheld tool the model calls anyway). A real captured run: memory arm
+  cites the seeded precedent at **0.9683 similarity** and its remediation quotes the historical
+  fix verbatim; the no-memory arm cites nothing and falls back to a generic triage playbook.
+  Both arms finalize to `awaiting_human`. `tests/e2e/test_baseline_comparison.py` asserts this
+  qualitatively (including that repeated runs against the same, idempotently-reseeded database
+  stay stable) as part of the `make ci` coverage gate.
 - STRIDE threat model + code review (0 Critical/High open) plus a separate CockroachDB-specific
   schema/transaction review that found and fixed 3 more issues.
+- CI now runs the full gate on every push/PR: lint, unit+integration+e2e tests with the 80%
+  coverage gate, `pip-audit`, `npm audit --omit=dev`, a pinned `gitleaks` secret scan, and a
+  `web` job (`tsc`, `oxlint`, `vitest`, `build`) — closing SECURITY.md F5. The `npm audit` gate
+  itself caught a real HIGH finding (`react-router` GHSA-qwww-vcr4-c8h2) during this pass,
+  fixed by a dependency bump; `npm audit --omit=dev` now reports 0.
 - Full AWS deployment artifacts prepared and validated (SAM template, least-privilege IAM, S3+
-  CloudFront with security headers, Budgets alarm, least-privilege CRDB grants script) — a
+  CloudFront with security headers, Budgets alarm, least-privilege CRDB grants script, plus a
+  new DLQ + CloudWatch alarm + SNS topic for the agent Lambda's failure destination) — a
   single reviewed command away from live, per [DEPLOYMENT.md](DEPLOYMENT.md).
 - Complete documentation set, written and self-corrected for accuracy against actual code state
   (not aspirational).
@@ -61,24 +84,35 @@ by the orchestrator (not just taken on a subagent's word) as of this writing.
 4. **Explicit deploy go-ahead** — `sam deploy` and `infra/deploy_web.sh` create real billable
    AWS resources and were deliberately not run without an explicit user decision, per the
    agency's cost-incurring-action guardrail.
-5. **Minor, lower-priority items** (all documented, none blocking): `web/`'s vitest suite not
-   yet wired into CI; `npm audit`/secret-scanning not yet in CI (SECURITY.md F5, partial);
-   unbounded ingest `metadata` size (F6); `CORS_ALLOWED_ORIGIN` default `*` needs tightening at
-   deploy (F4); a memory-vs-no-memory baseline comparison designed but not automated.
+5. **Minor, lower-priority items** (all documented, none blocking): unbounded ingest `metadata`
+   size (F6); `CORS_ALLOWED_ORIGIN` default `*` needs tightening at deploy (F4); the
+   least-privilege CockroachDB SQL user (F2) is prepared as a script but not yet applied to a
+   live cluster (blocked on deferred item 1 above, not a separate gap).
+
+   No longer deferred (fixed in this pass, see SECURITY.md/this record's build log): `web/`'s
+   vitest suite is now wired into CI; `npm audit`/secret-scanning are now in CI (SECURITY.md F5
+   fully closed); the memory-vs-no-memory baseline comparison is now automated.
 
 ## Build log (headline commands, all independently re-run by the orchestrator)
 
 ```
 $ make ci
-232 passed in 118.98s, 86.53% coverage (gate 80%)
+292 passed in 184.32s, 89.17% coverage (gate 80%)
 ruff check: All checks passed!
+ruff format --check: 95 files already formatted
 pip-audit: No known vulnerabilities found
 
-$ cd web && npx tsc -b --noEmit && npm run lint && npm run test && npm run build
-tsc: clean | oxlint: 0 errors | vitest: 34 passed (8 files) | build: 87.0kB gz
+$ cd web && npm ci && npx tsc -b --noEmit && npm run lint && npm run test && npm run build && npm audit --omit=dev
+tsc: clean | oxlint: 0 errors (2 fast-refresh warnings, non-blocking) | vitest: 58 passed (11 files)
+build: 87.48kB gz JS / 27.11kB gz CSS | npm audit --omit=dev: found 0 vulnerabilities
 
 $ make demo-local   (against a real local CockroachDB, run twice on separate clusters)
 similarity: 0.9683 / 0.97, recall_latency_ms: 3.089 / 3.259, final state: awaiting_human
+
+$ make baseline   (against a real local CockroachDB, deterministic fake LLM clients)
+memory arm:     cited=yes  top_similarity=0.9683  search_memory_called=yes  steps=4  tokens=400/200
+no_memory arm:  cited=no   top_similarity=n/a      search_memory_called=no   steps=3  tokens=300/150
+both arms finalize to: awaiting_human
 
 $ sam validate --lint -t infra/template.yaml --region us-east-1
 valid

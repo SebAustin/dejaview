@@ -178,8 +178,9 @@ both are gated on cloud-account access that was still pending when this doc was 
   support them).
 - **Testing:** `pytest` + `pytest-cov` (Python), `vitest` + Testing Library (web), a local
   `cockroach` binary for integration tests (no Docker).
-- **CI:** GitHub Actions — lint, unit tests, dependency audit (`pip-audit`), integration
-  tests with a real local CockroachDB and an 80% coverage gate.
+- **CI:** GitHub Actions — lint, unit tests, integration tests with a real local CockroachDB
+  and an 80% coverage gate, a `web` job (tsc/oxlint/vitest/build), dependency audit
+  (`pip-audit` + `npm audit --omit=dev`), and a pinned `gitleaks` secret scan.
 - **IaC (prepared):** AWS SAM (`infra/template.yaml`).
 
 ---
@@ -214,16 +215,16 @@ together, an 80% gate on `memory/` + `agent/` + `api/`), and `pip-audit`. See th
 `make ci` output captured in this repo's build log for the current pass/fail counts and
 coverage percentage.
 
-`.github/workflows/ci.yml` now also runs a `web` job (`npm ci`, `npx tsc -b --noEmit`,
-`npm run lint` (oxlint), `npm run test` (vitest, 34 tests / 8 files), `npm run build`) and a
+`.github/workflows/ci.yml` also runs a `web` job (`npm ci`, `npx tsc -b --noEmit`,
+`npm run lint` (oxlint), `npm run test` (vitest, 58 tests / 11 files), `npm run build`) and a
 `secrets` job (`gitleaks`, pinned to a specific commit SHA, scanning full git history) —
-closing most of SECURITY.md F5. The `security` job also now runs `npm audit --omit=dev` in
-`web/` alongside `pip-audit`; **as of this change that step is a known, currently RED
-finding** — `react-router`/`react-router-dom` < 7.19 has a HIGH-severity advisory
-([GHSA-qwww-vcr4-c8h2](https://github.com/advisories/GHSA-qwww-vcr4-c8h2)) fixed by a
-dependency bump in `web/package.json`, which is out of scope for the change that added this
-gate (see that change's notes). The gate is deliberately left blocking, not silenced, so the
-finding stays visible until it's actually fixed.
+closing SECURITY.md F5. The `security` job also runs `npm audit --omit=dev` in `web/`
+alongside `pip-audit`. That gate caught a real finding while it was being wired in —
+`react-router`/`react-router-dom` < 7.18.2 had a HIGH-severity advisory
+([GHSA-qwww-vcr4-c8h2](https://github.com/advisories/GHSA-qwww-vcr4-c8h2)) — since fixed by
+bumping the dependency to `7.18.2`; `npm audit --omit=dev` now reports 0 vulnerabilities. The
+gate stayed deliberately blocking (not silenced) the whole time the finding was open, exactly
+so it couldn't be missed.
 
 Other useful targets: `make test-unit` (fast, no DB), `make test-integration` (needs a local
 `cockroach` binary or `TEST_DATABASE_URL`), `make coverage`, `make lint`, `make audit`,

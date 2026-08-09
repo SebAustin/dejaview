@@ -1,4 +1,4 @@
-"""Robustness tests for `agent.loop.run_agent_loop` (docs/COCKROACHDB_REVIEW.md robustness
+"""Robustness tests for `agent.loop.run_agent_loop` (SECURITY.md §8 robustness
 review — C1/H2/H3). The review's key finding was that this surface had ZERO coverage: every
 existing test scripts a well-formed, one-tool-per-turn `FakeLLMClient` response, so a
 malformed model response or a non-lease exception never had a chance to escape unnoticed.

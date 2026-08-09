@@ -77,11 +77,32 @@ which of the two is currently reachable without spending a full demo run.
 ### 1.6 Tests and CI-equivalent checks
 
 ```bash
-make ci              # lint + format-check + full coverage-gated suite + pip-audit
+make ci              # lint + format-check + full coverage-gated suite (292 tests) + pip-audit
 make test-unit        # fast, no DB
 make test-integration # needs a local cockroach binary (or TEST_DATABASE_URL)
-cd web && npm test    # dashboard unit/component tests (not yet wired into CI)
+cd web && npm test    # dashboard unit/component tests — wired into CI's `web` job
 ```
+
+`.github/workflows/ci.yml` also runs (matching what `make ci` covers locally, plus the web
+side): a `web` job (`tsc -b --noEmit`, `oxlint`, `vitest`, `npm run build`), a `security` job
+(`pip-audit` + `npm audit --omit=dev`), and a `secrets` job (`gitleaks`, full git history).
+
+### 1.7 Memory-vs-no-memory baseline comparison
+
+```bash
+export DATABASE_URL=... API_KEY=...   # already migrated (make migrate)
+make baseline
+```
+
+Runs the exact same incident through the real agent loop twice against the same seeded
+CockroachDB: once with `search_memory` offered, once with it genuinely withheld from the
+model's `toolConfig` (not just "the fake client chooses not to call it" — `agent.loop
+.run_agent_loop`'s `tool_names` parameter actually narrows what's handed to `converse()`).
+Prints a side-by-side comparison table (similarity, whether a precedent was cited, steps
+taken, token counts, final incident state) and optionally writes machine-readable JSON
+(`--json-out path.json`). Deterministic fake LLM clients only — no AWS/Bedrock credentials or
+cost required. Safe to re-run repeatedly against the same database (the seed corpus is
+idempotent — see the "Memory vs. no-memory baseline" section of the [README](../README.md)).
 
 ---
 
@@ -149,12 +170,58 @@ redirect it to a file.
 **Deployed (once live):** CloudWatch Logs per function (`/aws/lambda/dejaview-api-<stage>`,
 `/aws/lambda/dejaview-agent-<stage>`); `Tracing: Active` (X-Ray) is enabled in
 `infra/template.yaml` for both functions. The AWS Budgets alarm notifies by email on 80%
-actual / 100% forecasted monthly spend. No dashboards or alerting beyond this are built —
-correctly scoped as out-of-bounds for a hackathon demo (`REQUIREMENTS.md` Non-goals).
+actual / 100% forecasted monthly spend.
+
+**Agent Lambda failure destination (H4, deployed only):** `AgentFunction` is configured with
+`EventInvokeConfig.MaximumRetryAttempts: 0` and an `OnFailure` destination pointing at an SQS
+dead-letter queue (`AgentFunctionDlq`, 14-day retention). A message landing there means a run
+checkpointed itself `failed` and the (deliberately disabled) async retry didn't fire, or —
+worse — the failure was so severe even that checkpoint didn't land. `AgentFunctionDlqDepthAlarm`
+(CloudWatch, `ApproximateNumberOfMessagesVisible >= 1`) notifies the `OpsAlertsTopic` SNS topic
+(email, `BudgetNotificationEmail`) whenever this happens — treat any message in this queue as a
+signal to go investigate the referenced `run_id` in `agent_run_steps`/`incident_events`
+directly (see §4 below), not as noise to dismiss.
+
+No dashboards or alerting beyond the above are built — correctly scoped as out-of-bounds for a
+hackathon demo (`REQUIREMENTS.md` Non-goals).
 
 ---
 
 ## 4. Common failures & troubleshooting
+
+### 4.1 "An agent run is wedged — how do I recover the incident?"
+
+An agent run can only get stuck in `running` if a container crashes hard enough to lose the
+process entirely (a lease-fenced/checkpointed step failure is now self-healing — see C1/H2 in
+`SECURITY.md` §8, `agent/loop_recovery.py`). If you still see an incident sitting in
+`diagnosing`/`awaiting_human` with no progress (a stale lease, a bug, or nobody following up):
+
+1. **Check whether it's actually stuck, or just slow/legitimately mid-lease.** `GET
+   /incidents/{id}` shows the latest `agent_run` row, including `status` and `step_index`.
+   `agent_runs.locked_until` (visible via `cockroach sql`) tells you whether the lease is still
+   live — if it's expired, a fresh invocation (or the next `POST /incidents/{id}/abandon` call
+   below) can proceed without waiting further.
+2. **Force it out of limbo:** `POST /incidents/{id}/abandon` (H5) — force-transitions the
+   incident straight to `stale`, bypassing the agent entirely, from any non-terminal state:
+
+   ```bash
+   curl -X POST -H "x-api-key: $API_KEY" -H "content-type: application/json" \
+     -d '{"reason": "wedged, nobody chasing this"}' \
+     http://127.0.0.1:8080/incidents/<incident-id>/abandon
+   ```
+
+   `reason` is optional (max 2,000 chars) and recorded as a `human_action` audit event. Fails
+   with `409` only if the incident is already terminal (`resolved`/`failed`/`stale`) — the
+   error body names the current state explicitly (`{"error": "...", "current_state": "..."}`).
+3. **Deployed only:** cross-check the agent Lambda's DLQ (`AgentFunctionDlq`) and its depth
+   alarm (§3 above) — a message there confirms the run's own async invocation gave up, which
+   corroborates that `abandon` (rather than "just wait") is the right call.
+
+This endpoint is the human's side of the same coin the C1/H2/H4 fixes are the system's side
+of: the system no longer silently wedges a run, and a human always has a one-call way out of
+whatever residual case still needs a person (see `docs/API.md`).
+
+### 4.2 Other symptoms
 
 | Symptom | Likely cause | Fix |
 |---|---|---|
@@ -168,6 +235,7 @@ correctly scoped as out-of-bounds for a hackathon demo (`REQUIREMENTS.md` Non-go
 | `scripts/smoke_bedrock.py` reports `SKIP (expected)` for Claude | Anthropic model access not yet approved on the AWS account (Titan is unaffected) | Not a bug — resubmit once Bedrock model access is approved. Everything else in the system (tests, `make demo-local`) works without it via the fake client. |
 | `sam validate` / `sam deploy` fails | No CockroachDB Cloud cluster / SSM parameters provisioned yet, or AWS credentials not configured | Deployment is prepared but not yet executed — work through §2.1's preconditions first; this is expected until that provisioning happens. |
 | Integration tests fail with "no cockroach binary on PATH" | `make test-integration` / `make test` needs a real `cockroach` binary | Install it (`brew install cockroachdb/tap/cockroach` or see cockroachlabs.com/docs/releases) or set `TEST_DATABASE_URL` to point at an already-running cluster. |
+| (Deployed) A message appears in `AgentFunctionDlq` / the DLQ depth alarm fires | An agent run's async invocation failed and gave up (`MaximumRetryAttempts: 0`, H4) — either it checkpointed itself `failed` cleanly, or failed too hard for even that | Inspect the referenced `run_id`'s `agent_run_steps`/`incident_events` for the failure detail (`agent/loop_recovery.py::abandon_run_on_error` records the exception type/message in the terminal step); if the incident itself is still stuck, use `POST /incidents/{id}/abandon` (§4.1) to give the human a clean exit. |
 
 ---
 
@@ -175,8 +243,10 @@ correctly scoped as out-of-bounds for a hackathon demo (`REQUIREMENTS.md` Non-go
 
 - Cloud deployment has not been executed (§2).
 - The least-privilege CockroachDB SQL user has not been applied anywhere yet
-  (`SECURITY.md` F2, HIGH).
-- `web/`'s `vitest` suite is not wired into CI (`.github/workflows/ci.yml`'s web job is
-  commented out pending that work).
-- CockroachDB tools 2–4 (ccloud CLI, Managed MCP Server, Agent Skills Repo) were not used in
-  this build — see the README's honesty table.
+  (`SECURITY.md` F2, HIGH) — the one remaining MUST-DO deploy-gate item.
+- Unbounded ingest `metadata` size (`SECURITY.md` F6) and the `CORS_ALLOWED_ORIGIN` default
+  `*` (F4, tightened automatically at deploy via the SAM template, but still a local-dev
+  default worth knowing about) remain open, low-severity.
+- CockroachDB tools 2–3 of 4 (`ccloud` CLI, Managed MCP Server) were not used in this build —
+  see the README's honesty table. (Tool 4, the Agent Skills Repo, *was* used — see
+  `docs/COCKROACHDB_REVIEW.md`.)

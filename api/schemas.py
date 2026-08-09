@@ -37,7 +37,7 @@ class AcknowledgeRequest(BaseModel):
 
 
 class AbandonRequest(BaseModel):
-    """`POST /incidents/{id}/abandon` body (H5, docs/COCKROACHDB_REVIEW.md robustness
+    """`POST /incidents/{id}/abandon` body (H5, SECURITY.md §8 robustness
     review) — a human's escape hatch for a run wedged by an agent-loop bug or an abandoned
     triage. Force-transitions ANY non-terminal incident to `stale`.
     """

@@ -26,10 +26,14 @@ looping forever; running out of its *step* budget (`MAX_STEPS`) instead marks th
 `failed` — a cost-control safety valve, not a "keep retrying" signal (see the docstring in
 `agent/loop.py`).
 
-Event writes are additionally keyed `UNIQUE (run_id, step_index, event_type)` with
+Event writes are additionally keyed `UNIQUE (run_id, step_index, event_type, ordinal)` with
 `ON CONFLICT DO NOTHING`, and a `mark_state` transition whose target equals the current state
 is defined as an idempotent no-op — so replaying step *k* after a crash never produces a
-duplicate event or an invalid-transition error.
+duplicate event or an invalid-transition error. (The `ordinal` column was added by a later
+robustness pass — see `SECURITY.md` §8, finding H3 — after the original 3-column key was found
+to silently drop the *second* same-type event emitted within one parallel-tool-use turn; the
+idempotent-replay property this ADR describes was never wrong, just under-keyed for that one
+case.)
 
 ## Consequences
 

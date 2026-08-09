@@ -112,7 +112,7 @@ def run_read[T](
     row_factory: Any | None = None,
 ) -> T:
     """Run a read-only `fn(cursor)` and always leave `conn` idle afterwards (M10,
-    docs/COCKROACHDB_REVIEW.md robustness review).
+    SECURITY.md §8 robustness review).
 
     Every read-only store function used to do `with conn.cursor() as cur: ...` followed by
     a bare `conn.commit()` call sitting OUTSIDE the cursor block. If `fn` (an `execute`)

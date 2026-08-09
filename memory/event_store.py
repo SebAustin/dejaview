@@ -94,7 +94,7 @@ def append_event_cur(
 
     Args:
         ordinal: Disambiguates multiple events of the SAME `event_type` emitted within one
-            step (H3, docs/COCKROACHDB_REVIEW.md robustness review) — e.g. a single turn
+            step (H3, SECURITY.md §8 robustness review) — e.g. a single turn
             calling both `propose_diagnosis` and `propose_remediation`, which both write
             `event_type="agent_message"`. `agent/persist.py` assigns this as the
             descriptor's position within the step. Defaults to `0` for the common

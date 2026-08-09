@@ -138,6 +138,18 @@ Full ADRs for the top decisions live in [`docs/adr/`](adr/); this is the condens
   `manylinux2014_x86_64` binary wheel that bundles `libpq` (so nothing extra is needed in a
   Lambda image), and clean server-side parameter binding for the `VECTOR` literal.
 
+- **Terminal-fail, don't retry-forever, on a non-lease step failure**
+  ([ADR-0005](adr/0005-fail-terminal-not-retry-forever.md)). A step failure that isn't a lost
+  lease now commits a terminal `failed` checkpoint and releases the lease, and the agent
+  Lambda's async-invoke retry is set to zero (paired with a DLQ + alarm) — a checkpointed
+  failure gains nothing from replaying the identical deterministic crash. See §7 below.
+
+- **Genuinely narrow `toolConfig` for the no-memory baseline control**
+  ([ADR-0006](adr/0006-genuine-tool-withholding-for-baseline-control.md)). `search_memory` is
+  actually absent from what the model is offered in the baseline harness's control arm, not
+  just unused by a cooperative fake client — the only way the memory-vs-no-memory comparison's
+  claim holds against a real model, not just a scripted one. See §7.1 below.
+
 ## 5. Data model
 
 Full DDL: [`memory/schema.sql`](../memory/schema.sql). All objects live in schema `dejaview`.
@@ -200,7 +212,74 @@ These are real numbers from one local run, not fixed constants — expect them t
 run to run (embedding content, table size, hardware) but stay in this range for the seeded
 demo corpus.
 
-## 7. Multi-region path (documented, not built)
+## 7. Failure handling and recovery (robustness review, second pass)
+
+A later review pass (referenced throughout the code as the "robustness review," findings
+C1/H2–H5/M6–M10/L15 — full writeup in [`SECURITY.md` §8](../SECURITY.md)) hardened the loop
+against a specific failure class §2's happy-path diagram doesn't show: **what happens when a
+step fails for a reason that isn't a lost lease?** Before this pass, any such exception
+propagated out of `run_agent_loop` uncaught, leaving `agent_runs.status='running'` with the
+lease still held — nothing could reclaim it, and Lambda's async-invoke retry would faithfully
+replay the identical deterministic crash up to 3 times before silently giving up.
+
+```mermaid
+flowchart TD
+  A[Converse round-trip] --> B{Renew lease}
+  B -- lease lost --> C[lease_lost_outcome:\nself-invoke continuation]
+  B -- renewed --> D[execute tool calls]
+  D -- malformed/unknown/withheld\ntool input --> E["error tool result\n(model self-corrects next turn)"]
+  D -- genuine infra failure --> F
+  D -- ok --> G[persist_step: one txn]
+  G -- LeaseLostError --> C
+  G -- state-transition conflict\n(human raced the model) --> H[finalize gracefully\nas completed]
+  G -- other exception --> F["abandon_run_on_error:\ncommit terminal 'failed' checkpoint,\nrelease lease"]
+  G -- success --> I{terminal descriptor?}
+  I -- yes --> J[release lease, finalize]
+  I -- no --> A
+  F --> K[(agent_run_steps: failed)]
+  K --> L["Lambda EventInvokeConfig:\nMaximumRetryAttempts 0 -> SQS DLQ"]
+  L --> M[CloudWatch alarm -> SNS]
+```
+
+Three independent mechanisms, each closing a different gap:
+
+- **Exception-guarded step body** (`agent/loop.py`, `agent/loop_recovery.py`). Every
+  `persist_step`/`execute_tool` call site is wrapped: a `LeaseLostError` triggers a
+  self-invoked continuation (H2); any other exception commits a terminal `failed` checkpoint
+  describing the error and releases the lease (`abandon_run_on_error`, C1a) — the run is never
+  left `running` after an unhandled failure. A state-transition conflict (a human clicked
+  "Apply Suggested Fix" while the agent was mid-turn, C1c) isn't treated as a bug at all: the
+  step is re-persisted with the state-change descriptor dropped and the run finalizes
+  `completed` (`persist_step_or_state_conflict`).
+- **Tools fail soft, not hard** (`agent/tools.py`, C1b). Malformed/unknown/withheld model tool
+  input returns an `{"error": ...}` tool result instead of raising — the model sees its own
+  mistake on the next turn and can self-correct. A hard raise is reserved for genuine
+  infrastructure failures (a DB error inside a tool's own read, an embedding-call failure),
+  which the loop's outer try/except (C1a) still catches.
+- **Lambda-level backstop** (`infra/template.yaml`, H4). `AgentFunction` is invoked only
+  asynchronously, so it needs its own retry/failure policy: `EventInvokeConfig
+  .MaximumRetryAttempts: 0` (a checkpointed C1 failure gains nothing from a blind async retry)
+  plus an SQS dead-letter queue and a CloudWatch alarm (→ SNS) on any message landing there —
+  every unrecoverable failure now surfaces to an operator instead of vanishing into a log line.
+  `POST /incidents/{id}/abandon` (H5) is the human-facing counterpart: a one-call way to force
+  any non-terminal incident to `stale` when a person, not the system, needs to close out a
+  triage — see the [runbook](runbook.md) §4.1.
+
+## 7.1 Restricting the tool set (`tool_names`)
+
+`agent.loop.run_agent_loop` accepts an optional `tool_names: Collection[str] | None` parameter
+that narrows `agent.tools.TOOL_SPECS` to a subset before it's ever handed to
+`llm_client.converse()`'s `tools` argument — `None` (the default, and every pre-existing call
+site's behavior) offers every tool. This exists to make `chaos/baseline.py`'s memory-vs-
+no-memory comparison (see the [README](../README.md)) a genuine experimental control: the
+no-memory arm's `toolConfig` genuinely lacks `search_memory`'s schema, not just "the fake
+client chooses not to call it," which would say nothing about how a real model — with no
+insight into what a mock client will or won't do — would behave. As defense in depth,
+`agent.tools.execute_tool` also rejects a withheld tool the model calls anyway with an error
+tool result (never a crash) — the same C1b machinery that handles any other malformed tool
+call, exercised directly by `tests/integration/test_agent_loop_robustness.py`.
+
+## 8. Multi-region path (documented, not built)
 
 Out of scope for the hackathon build (NFR-8). If this went to production: CockroachDB
 supports multi-region survival goals (`REGIONAL BY ROW` / `SURVIVE REGION FAILURE`) that would
@@ -210,12 +289,14 @@ a global entrypoint (e.g. Route 53 latency routing), each pointing at the neares
 region. None of this is provisioned — `us-east-1` only, one CockroachDB Cloud serverless
 cluster, by design for a hackathon-scoped demo.
 
-## 8. Known gaps (see also `SECURITY.md` and the [runbook](runbook.md))
+## 9. Known gaps (see also `SECURITY.md` and the [runbook](runbook.md))
 
 - Cloud deployment (Lambda, S3/CloudFront, a CockroachDB Cloud cluster) is prepared as code
   but not executed — see [runbook.md](runbook.md).
 - The least-privilege CockroachDB SQL user (`infra/grants.sql`) has not been applied anywhere
   yet — local dev runs as `root` against a local insecure cluster. This is a deploy-gate
-  precondition, not a local-dev concern (`SECURITY.md` F2).
-- The web dashboard's own test suite (`vitest`, 34 tests) is not yet wired into CI —
-  `.github/workflows/ci.yml` only runs the Python lint/unit/integration/audit jobs today.
+  precondition, not a local-dev concern (`SECURITY.md` F2) — the one remaining MUST-DO before
+  a public URL goes live.
+- Unbounded ingest `metadata` size (`SECURITY.md` F6) and the local-dev `CORS_ALLOWED_ORIGIN`
+  default of `*` (F4, tightened automatically at deploy via the SAM template) remain open,
+  low-severity.

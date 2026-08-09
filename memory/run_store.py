@@ -175,7 +175,7 @@ def renew_lease(
 ) -> bool:
     """Extend the lease `holder` currently owns. Returns False if it no longer owns it.
 
-    H2 (docs/COCKROACHDB_REVIEW.md robustness review): the `WHERE` clause requires
+    H2 (SECURITY.md §8 robustness review): the `WHERE` clause requires
     `locked_until > now()`, matching `advance_step_cur`'s fence exactly — an
     expired-but-unreclaimed lease is "lost", not silently renewable, just like it isn't
     silently writable. Without this, a holder whose lease expired (but that no other

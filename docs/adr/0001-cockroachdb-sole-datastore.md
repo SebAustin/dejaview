@@ -34,11 +34,13 @@ dependency `api/` and `agent/` have.
   hackathon's incident volume (a few hundred memories) — the verified local recall latency is
   single-digit milliseconds (~3ms observed), well within budget for a synchronous tool call
   inside an agent loop step.
-- No message queue for the async agent invocation — Lambda's native async `Invoke` (event)
-  plays that role, with CockroachDB providing the idempotency/lease layer (`agent_runs.locked_by`)
-  that a queue's visibility-timeout mechanism would otherwise provide. This means the
-  "queue" has no independent existence to inspect outside of Lambda's own console — a minor
-  observability trade-off, accepted for a smaller surface area.
+- No message queue for the *primary* async agent invocation — Lambda's native async `Invoke`
+  (event) plays that role, with CockroachDB providing the idempotency/lease layer
+  (`agent_runs.locked_by`) that a queue's visibility-timeout mechanism would otherwise
+  provide. (A later robustness pass did add one small, deliberately narrow SQS queue — not for
+  the primary invocation path, but as `AgentFunction`'s async-invoke *failure destination*
+  (`infra/template.yaml`'s `AgentFunctionDlq`, ADR-0005) — an observability/forensics backstop
+  for unrecoverable failures, not a replacement for CockroachDB's own idempotency mechanism.)
 - CockroachDB serverless free-tier connection limits become the binding constraint under
   load; mitigated by one connection per warm Lambda container (no pool) plus reserved
   concurrency caps (see `docs/ARCHITECTURE.md` §4).

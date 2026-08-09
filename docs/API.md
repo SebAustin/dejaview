@@ -24,13 +24,25 @@ indicating the category (`api/errors.py`):
 
 | Status | Meaning |
 |---|---|
-| 400 (via router, malformed JSON) | Request body is not valid JSON |
 | 401 | Missing/invalid `x-api-key` |
 | 404 | Resource not found, or an invalid UUID in the path |
-| 409 | Well-formed request, invalid for current state (e.g. an illegal state transition, or applying a fix with no remediation proposed yet) |
-| 422 | Body parsed as JSON but failed schema validation (Pydantic) |
+| 409 | Well-formed request, invalid for current state (e.g. an illegal state transition, applying a fix with no remediation proposed yet, or abandoning an already-terminal incident); body is `{"error": "<message>", "current_state": "<state>"}` for a state-transition conflict — see below |
+| 422 | Body is not valid JSON, or parses as JSON but fails schema validation (Pydantic) — both are `BadRequestError` (`api/errors.py`), status 422. (Not 400 — despite the name "bad request", every malformed-body case in this API, including unparseable JSON, is mapped to 422, never 400.) |
 | 429 | This API key's daily invocation ceiling is exhausted (only `POST /incidents` counts against it) |
 | 500 | Unhandled server error (generic message; no stack trace or internals leaked) |
+
+**The 409 envelope for state-transition conflicts** (`InvalidTransitionError`, e.g. an
+`abandon`/`apply-fix`/`resolve` call against an incident that's already terminal) carries a
+structured `current_state` field alongside `error`, so a caller/dashboard can branch on it
+without parsing the message text:
+
+```json
+{"error": "incident is currently 'resolved'; it cannot be transitioned to 'stale' from there",
+ "current_state": "resolved"}
+```
+
+Other 409s (e.g. `apply-fix` with no remediation proposed yet) and all other error statuses
+use the plain `{"error": "<message>"}` shape with no extra fields.
 
 ## `GET /health`, `GET /healthz`, `GET /`
 
@@ -176,7 +188,7 @@ non-terminal state (`open`, `diagnosing`, `awaiting_human`, `mitigated`; all alr
 **Response `200`:** `{"incident": {"...": "state now stale"}}`
 
 Fails with `409` if the incident is already terminal (`resolved`/`failed`/`stale`) — the
-error body names the current state explicitly (`{"error": "...", "current_state": "..."}"`).
+error body names the current state explicitly (`{"error": "...", "current_state": "..."}`).
 
 ## Tool contract used internally (not a public HTTP endpoint)
 

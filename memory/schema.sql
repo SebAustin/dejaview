@@ -41,7 +41,7 @@ CREATE TABLE IF NOT EXISTS dejaview.incident_events (
   incident_id UUID NOT NULL REFERENCES dejaview.incidents(id),  -- FK kept: low write volume, integrity matters
   run_id      UUID NULL,          -- dejaview.agent_runs.id when emitted by a loop step
   step_index  INT8 NULL,          -- the loop step that emitted it (NULL for human/ingest events)
-  -- H3 (docs/COCKROACHDB_REVIEW.md robustness review): disambiguates multiple events of the
+  -- H3 (SECURITY.md §8 robustness review): disambiguates multiple events of the
   -- SAME event_type emitted within one step (e.g. propose_diagnosis + propose_remediation
   -- both write event_type='agent_message' in a single turn when Claude does parallel tool
   -- use). Assigned by agent/persist.py as the event descriptor's position within the step.

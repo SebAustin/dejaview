@@ -203,7 +203,7 @@ def handle_apply_fix(
 def handle_abandon_incident(
     conn: psycopg.Connection, *, headers: dict[str, str], incident_id: str, body: str | None
 ) -> dict[str, Any]:
-    """Handle `POST /incidents/{id}/abandon` (H5, docs/COCKROACHDB_REVIEW.md robustness
+    """Handle `POST /incidents/{id}/abandon` (H5, SECURITY.md §8 robustness
     review): a human's way out of a run wedged by an agent-loop bug, a crashed/orphaned
     lease, or a triage nobody is going to finish. Force-transitions the incident straight to
     `stale` — "no longer being pursued" — bypassing the agent entirely.

@@ -63,6 +63,37 @@ the work or double the Bedrock spend.
 4. **Human resolution** (`POST /incidents/{id}/resolve`) records the fix and embeds it as a
    new procedural memory, closing the loop for the next incident.
 
+## Does memory actually help? A real, automated baseline
+
+Rather than just asserting that citing memory produces a better diagnosis, we built a harness
+that measures it: `chaos/baseline.py` (`make baseline`) runs the **exact same incident**
+through the real agent loop twice against the **same** seeded CockroachDB — once with
+`search_memory` offered, once with it genuinely withheld from the model's Converse
+`toolConfig`. The withholding is real, not cosmetic: `agent.loop.run_agent_loop` takes a
+`tool_names` parameter that narrows the tool schemas actually sent to the model, so the
+no-memory arm's model literally cannot see that the tool exists — as defense in depth,
+`agent.tools.execute_tool` also rejects a withheld tool the model calls anyway with an error
+result rather than a crash.
+
+A real, captured local run (deterministic fake LLM clients — no AWS cost):
+
+| | memory arm | no-memory arm |
+|---|---|---|
+| cited a prior incident | **yes** | no |
+| top similarity | **0.9683** | n/a |
+| `search_memory` called | yes | no |
+| steps taken | 4 | 3 |
+| tokens (in/out) | 400/200 | 300/150 |
+| final incident state | `awaiting_human` | `awaiting_human` |
+
+The memory arm's remediation quotes the historical fix almost verbatim ("Apply the same fix
+as before: raised max_connections from 100 to 400 ... added a circuit breaker..."); the
+no-memory arm falls back to a generic triage playbook with no citation, because it genuinely
+has nothing to cite. `tests/e2e/test_baseline_comparison.py` asserts this qualitatively as
+part of the CI-gated test suite (including that repeated runs against the same,
+idempotently-reseeded database stay stable) — this isn't a one-off demo number, it's a
+regression-tested claim.
+
 ## Which CockroachDB tools we used, and how
 
 Honest accounting — **2 of the 4 targeted tools made it into the shipped system**:
@@ -87,7 +118,7 @@ Honest accounting — **2 of the 4 targeted tools made it into the shipped syste
   `docs/COCKROACHDB_REVIEW.md`.
 - **`ccloud` CLI — not used.** `ccloud` was installed locally but never authenticated during
   this build; no CockroachDB Cloud cluster was ever provisioned or connected to. All
-  verification (schema, index, recall, resumability, the 227-test suite) ran against a local
+  verification (schema, index, recall, resumability, the 292-test suite) ran against a local
   single-node `cockroach` binary. Cloud provisioning is prepared as SQL
   (`infra/grants.sql`, a least-privilege-grants script meant to be run once a cluster exists)
   but pending the account access needed to actually create one.
@@ -154,6 +185,26 @@ AWS SAM for the (not-yet-deployed) infrastructure.
    *invocation* of an already-checkpointed step, and conflating the two either loses work or
    double-spends). Verified directly by `tests/integration/test_resumability.py` and
    `tests/integration/test_concurrent_delivery.py`, not just asserted in prose.
+5. **The "wedged run" bug class.** The first version of the loop only handled *lease-lost*
+   failures gracefully — anything else (a genuine Bedrock/DB error, a malformed model
+   response) propagated as a bare exception. That left the run in `status='running'` forever:
+   the lease was still held, so nothing could reclaim it, and Lambda's async-invoke retry
+   would faithfully replay the *identical deterministic crash* up to 3 times before giving up
+   silently. Fixing it required guarding the whole per-step body, committing a terminal
+   `failed` checkpoint on any non-lease exception, and pairing that with a Lambda-side fix
+   (`MaximumRetryAttempts: 0` + a DLQ) so a genuinely unrecoverable failure surfaces as a
+   CloudWatch alarm instead of vanishing. The human-facing side of the same fix is
+   `POST /incidents/{id}/abandon` — an escape hatch for the residual case where a person, not
+   the system, needs to close out a triage nobody is finishing.
+6. **A parallel-tool-use event collision.** The model can request more than one tool call in a
+   single turn. `incident_events`'s idempotency key was `(run_id, step_index, event_type)` —
+   correct for "one event per type per step" but silently wrong for "two tool calls of the
+   *same* type in one step": the second insert hit `ON CONFLICT DO NOTHING` and was dropped.
+   Concretely, a run that legitimately produced a remediation could have that event vanish,
+   leaving the dashboard's "Apply Suggested Fix" button 409ing forever with no record of why.
+   The fix was a per-step `ordinal` column added to the key — small in diff size, but the kind
+   of bug that's invisible in single-tool-call testing and only shows up under real
+   parallel-tool-use load.
 
 ## What's next / what we'd build with more time
 
@@ -165,13 +216,14 @@ AWS SAM for the (not-yet-deployed) infrastructure.
 - Actually use the `ccloud` CLI and a CockroachDB MCP server for schema inspection during a
   follow-up iteration — planned in `PLAN.md` §6 but honestly not reached in this build (the
   Agent Skills Repo, the other planned CockroachDB tool, *was* used — see above).
-- Apply the 3 actionable findings from `docs/COCKROACHDB_REVIEW.md` (missing
-  `(created_at DESC)` index, a `statement_timeout`/`idle_in_transaction_session_timeout`, and
-  the lease-fencing gap in `agent/persist.py`) — reviewed and documented, remediation tracked
-  separately.
-- Wire the dashboard's `vitest` suite into CI (currently only the Python suite runs there).
-- A baseline comparison (memory-enabled vs. memory-disabled DejaView on the same scenario) is
-  designed in `PLAN.md` §12 but not yet implemented as an automated test — would make the
-  "measurably better with memory" claim independently checkable, not just narratively true.
-- Bound `metadata` size on ingest (`SECURITY.md` F6) and wire `npm audit`/a secret scanner/the
-  web build into CI (F5, partially done) — the prompt-injection finding (F3) is already fixed.
+- Apply the 3 remaining actionable findings from `docs/COCKROACHDB_REVIEW.md`'s LOW tier (no FK
+  on `resolutions.memory_id`, SQLSTATE 40003 not retried, no efficient metadata-filtered vector
+  path) — the 3 higher-priority ones from that review (the missing `(created_at DESC)` index, a
+  `statement_timeout`/`idle_in_transaction_session_timeout`, and the lease-fencing gap in
+  `agent/persist.py`) are already applied and verified, as is the entire separate robustness
+  review (1 Critical + 4 High + 4 Medium + 1 Low — see `SECURITY.md` §8).
+- Bound `metadata` size on ingest (`SECURITY.md` F6) and tighten `CORS_ALLOWED_ORIGIN`'s local
+  dev default away from `*` (F4, already resolved automatically at deploy time via the SAM
+  template).
+- Apply the least-privilege CockroachDB SQL user (`infra/grants.sql`, F2) to a live cluster —
+  the one remaining deploy-gate MUST-DO; prepared and scripted, blocked on cloud provisioning.

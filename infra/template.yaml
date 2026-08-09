@@ -169,7 +169,7 @@ Resources:
       Timeout: 900 # full 15-minute Lambda cap; loop checkpoints + self-continues before this (SAFETY_MARGIN_SECONDS)
       ReservedConcurrentExecutions: !Ref ReservedConcurrencyAgent
       Role: !GetAtt AgentFunctionRole.Arn
-      # H4 (docs/COCKROACHDB_REVIEW.md robustness review): this function is invoked ONLY
+      # H4 (SECURITY.md §8 robustness review): this function is invoked ONLY
       # asynchronously (the api Lambda's Invoke and its own self-invoke continuation), so
       # without this it inherits Lambda's async-invoke defaults — 2 retries, no DLQ. Every
       # unrecoverable failure (post-C1, a run that legitimately checkpointed itself `failed`
@@ -289,7 +289,7 @@ Resources:
                 Resource: !GetAtt AgentFunctionDlq.Arn
 
   # ---------------------------------------------------------------------------------------
-  # H4 (docs/COCKROACHDB_REVIEW.md robustness review): DLQ + depth alarm for AgentFunction's
+  # H4 (SECURITY.md §8 robustness review): DLQ + depth alarm for AgentFunction's
   # async-invoke failure destination — see AgentFunction.EventInvokeConfig above. A message
   # landing here means a run checkpointed itself `failed` (C1) or, worse, failed so hard even
   # that checkpoint didn't land; either way it needs a human look, not a silent retry storm.
