@@ -63,10 +63,11 @@ demo-local:
 	uv run python -m scripts.demo_local
 
 # Memory-vs-no-memory baseline comparison (PLAN.md §12, chaos/baseline.py): runs the same
-# SC-1-anchored incident through the real agent loop twice — search_memory genuinely used,
-# then structurally disabled — against the SAME local CockroachDB, and prints a side-by-side
-# comparison table. Deterministic fake LLM client only (see chaos/baseline.py's module
-# docstring for the honest scope note) — no AWS/Bedrock credentials or cost required.
+# SC-1-anchored incident through the real agent loop twice — search_memory genuinely offered,
+# then genuinely withheld from toolConfig (agent.loop.run_agent_loop's tool_names, not just a
+# fake client choosing not to call it) — against the SAME local CockroachDB, idempotently
+# re-seeded, and prints a side-by-side comparison table. Deterministic fake LLM client only
+# (see chaos/baseline.py's module docstring) — no AWS/Bedrock credentials or cost required.
 # DATABASE_URL/API_KEY must be set and the schema already migrated (`make migrate`).
 baseline:
 	uv run python -m chaos.baseline

@@ -239,9 +239,8 @@ make baseline   # needs DATABASE_URL/API_KEY set and the schema already migrated
 
 Automates the comparison PLAN.md §12 designed but never automated: `chaos/baseline.py` runs
 the SAME incident through the real agent loop twice against the SAME seeded CockroachDB —
-once with `search_memory` genuinely used, once with it structurally disabled (see the
-module's docstring for the honest scope note on what "disabled" means for a deterministic
-fake client) — and prints a side-by-side comparison table plus a machine-readable JSON
+once with `search_memory` genuinely used, once with it genuinely withheld from the model's
+`toolConfig` — and prints a side-by-side comparison table plus a machine-readable JSON
 report (`--json-out`). `tests/e2e/test_baseline_comparison.py` asserts the qualitative claim
 against a real local cluster: the memory-enabled arm recalls the seeded precedent above the
 similarity threshold and its remediation genuinely quotes the historical fix text; the
@@ -255,12 +254,22 @@ steps taken              4                     3
 final incident state    awaiting_human        awaiting_human
 ```
 
-**Honest caveat:** re-running `chaos.baseline`/`chaos.seed.seed_database` repeatedly against
-an already-seeded database (instead of a fresh one) accumulates duplicate near-identical
-seed incidents, which can push the historical fix's specific memory row out of the recall
-window and degrade the memory arm's remediation to quoting the symptom text instead of the
-fix — it never crashes, just gets less specific. `make baseline` and the pytest gate both
-seed exactly once against a clean database, so this doesn't affect either.
+**The control is a real one, not a structural one.** `agent/loop.py::run_agent_loop` takes a
+`tool_names` parameter that genuinely narrows the `toolConfig` handed to the model's
+`converse()` call; the no-memory arm runs with `search_memory` excluded from that set, so its
+schema is actually absent from what the model is offered — not merely "the fake client
+chooses not to call it." As defense in depth, `agent.tools.execute_tool` also rejects a
+withheld tool the model calls anyway with an error tool result (never a crash);
+`tests/integration/test_agent_loop_robustness.py` proves this with a client that tries to
+call `search_memory` despite it being withheld and asserts no vector recall occurs.
+
+`chaos.seed.seed_database` is idempotent by default: repeated `make baseline` runs against
+the SAME already-seeded database replace the prior corpus instead of accumulating duplicate
+near-identical incidents (which used to be able to push the historical fix's memory row out
+of the recall window and degrade the memory arm's remediation to quoting the symptom instead
+of the fix). `tests/e2e/test_baseline_comparison.py` includes a test that runs the full
+comparison twice against the same database and asserts the memory arm still cites the
+correct historical fix both times.
 
 ---
 

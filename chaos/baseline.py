@@ -8,39 +8,44 @@ incident through `agent.loop.run_agent_loop` twice against the SAME seeded Cockr
     its diagnosis/remediation in whatever the real vector recall returns — a general-purpose
     autopilot (not a fixed script for one incident), so it generalizes to any incident the
     harness is pointed at, same discipline as `agent.fake_client.RuleBasedLLMClient`.
-  - **no-memory arm** (`NoMemoryLLMClient`): structurally never calls `search_memory` —
-    every decision comes from the incident report text alone, carried in the same Converse
+  - **no-memory arm** (`NoMemoryLLMClient`): `search_memory` is genuinely WITHHELD from this
+    arm's `toolConfig` (`agent.loop.run_agent_loop`'s `tool_names`, see below) — every
+    decision comes from the incident report text alone, carried in the same Converse
     message shape the treatment arm uses.
 
-**Honest scope note on "same tools."** `agent/loop.py` always passes the full
-`agent.tools.TOOL_SPECS` (including `search_memory`'s schema) into `llm_client.converse()`
-— that is fixed inside `agent/loop.py`, which this change does not edit. For a REAL Bedrock
-model, withholding `search_memory` from the offered `toolConfig` is what would stop it being
-called; the deterministic fake clients used here (like every other fake client in this
-codebase, PLAN.md §8) don't introspect `tools` at all, so the "disabled" behavior is instead
-enforced structurally: `NoMemoryLLMClient` simply never emits a `search_memory` tool-use
-block, which is the observable-behavior equivalent of "the tool is not offered / returns
-nothing" for the purposes of this comparison. This is disclosed here rather than papered
-over — see `README.md`'s baseline section for the same caveat surfaced to a reader.
+**The control is enforced by real tool withholding, not just client behavior.** Earlier
+versions of this harness relied on `NoMemoryLLMClient` simply choosing never to emit a
+`search_memory` tool-use block, while `agent/loop.py` still passed the FULL
+`agent.tools.TOOL_SPECS` (including `search_memory`'s schema) into `llm_client.converse()`.
+That was a sound control only because the deterministic fake clients don't introspect
+`tools` — it would NOT have been sound against a real Bedrock model, which could call
+`search_memory` regardless of the fake's own restraint. `agent/loop.py::run_agent_loop` now
+accepts a `tool_names` parameter that genuinely narrows the `toolConfig` handed to
+`converse()`; this module's no-memory arm passes `NO_MEMORY_TOOL_NAMES` (every tool except
+`search_memory`), so the schema itself is absent from what the model is offered. As defense
+in depth, `agent.tools.execute_tool` also refuses a withheld tool the model calls anyway
+(`ToolWithheldError` -> an error tool result, never a crash) — exercised directly by
+`tests/integration/test_agent_loop_robustness.py`'s withholding test, which scripts a client
+that tries to call `search_memory` despite it being withheld and asserts it gets an error
+result with no vector recall performed.
 
 Neither arm mocks the memory layer itself: both drive the exact same real `run_agent_loop`,
 real `persist_step`, real CockroachDB vector recall as `chaos/demo_scenario.py`'s SC-1 path
-— only the model's tool-calling policy differs between arms.
+— only the tools offered and the model's tool-calling policy differ between arms.
 
-**Honest precondition: run against a freshly-migrated/seeded database.** Same assumption
+**Honest precondition: run against a migrated database.** Same assumption
 `chaos/demo_scenario.py` already makes ("assumes `chaos.seed.seed_database` has already
 run"). `MemoryAutopilotLLMClient` grounds its remediation on the top-similarity match's own
 `source_incident_id`-linked procedural sibling WITHIN the `search_memory` result window
 (`_best_procedural_fix`, honestly using only what the tool already returned — see below).
-If `chaos.seed.seed_database` is invoked repeatedly against the SAME already-seeded
-database (rather than a fresh one), the corpus accumulates duplicate near-identical anchor
-incidents; a duplicate's episodic entry can then outrank the true anchor's own procedural
-fix out of the top-`k` window, and the remediation degrades to quoting the symptom text
-instead of the historical fix (it never crashes — `_best_procedural_fix` falls back to the
-primary match — but it's less specific). Observed directly while building this harness by
-re-running `chaos.baseline` twice against one persistent local cluster without re-migrating
-in between; `make baseline` and the `tests/e2e/test_baseline_comparison.py` gate both seed
-exactly once against a clean database, so this doesn't affect them.
+`chaos.seed.seed_database` is idempotent by default (`reset_existing=True`, see its own
+docstring): repeated `make baseline` runs against the SAME already-seeded database replace
+the corpus 1:1 rather than accumulating duplicate near-identical anchor incidents, so the
+top-`k` recall window degrading the memory arm's remediation to quoting the symptom instead
+of the historical fix (observed while building this harness, before that fix) no longer
+happens on repeat runs — `tests/e2e/test_baseline_comparison.py` includes a test that runs
+the full comparison twice against the same database and asserts the memory arm still cites
+the correct historical fix both times.
 """
 
 from __future__ import annotations
@@ -61,6 +66,7 @@ from agent.config import SIMILARITY_THRESHOLD
 from agent.fake_client import end_turn, fake_embed, tool_use_turn
 from agent.llm_client import ConverseResult
 from agent.loop import run_agent_loop
+from agent.tools import SEARCH_MEMORY, TOOL_SPECS
 from api.agent_invoker import RecordingAgentInvoker
 from chaos.client import DirectFunctionPoster
 from chaos.demo_scenario import INCIDENT_B
@@ -77,6 +83,13 @@ _INCIDENT_REPORT_RE = re.compile(r"<incident_report>(.*?)</incident_report>", re
 _DESCRIPTION_RE = re.compile(r"^\s*description:\s*(.+)$", re.MULTILINE)
 _SERVICE_RE = re.compile(r"^\s*service:\s*(.+)$", re.MULTILINE)
 _DEFAULT_TOP_K = 5
+
+#: Every tool EXCEPT `search_memory` — passed as the no-memory arm's `run_agent_loop`
+#: `tool_names`, so `search_memory`'s schema is genuinely absent from that arm's
+#: `toolConfig` (see module docstring: this is what makes the control real, not structural).
+NO_MEMORY_TOOL_NAMES = frozenset(
+    spec["toolSpec"]["name"] for spec in TOOL_SPECS if spec["toolSpec"]["name"] != SEARCH_MEMORY
+)
 
 
 # --- message-history introspection (small, self-contained — deliberately not imported from
@@ -234,11 +247,14 @@ class MemoryAutopilotLLMClient:
 
 class NoMemoryLLMClient:
     """The naive no-memory baseline (PLAN.md §12): the SAME tool-calling shape as
-    `MemoryAutopilotLLMClient` minus the memory step. `search_memory` is structurally never
-    invoked — every decision is made from the `<incident_report>` text alone, carried in the
-    conversation exactly like the treatment arm's kickoff turn. See the module docstring for
-    the honest caveat on why this is enforced structurally rather than via a stripped
-    `toolConfig` (this codebase's deterministic fakes don't introspect `tools` either way).
+    `MemoryAutopilotLLMClient` minus the memory step. `search_memory` is genuinely withheld
+    from this arm's `toolConfig` (`run_baseline_comparison` runs it with
+    `tool_names=NO_MEMORY_TOOL_NAMES`) — every decision is made from the `<incident_report>`
+    text alone, carried in the conversation exactly like the treatment arm's kickoff turn.
+    This client also never chooses to call `search_memory` on its own, so in the ordinary
+    case the withholding is never even exercised at the `execute_tool` defense-in-depth
+    layer — see `tests/integration/test_agent_loop_robustness.py` for a client that DOES try
+    to call a withheld tool, proving that layer is real.
     """
 
     def embed(self, text: str) -> list[float]:
@@ -435,9 +451,10 @@ def _run_arm(
     api_key: str,
     client: _MeteredLLMClient,
     holder: str,
+    tool_names: frozenset[str] | None,
 ) -> ArmResult:
     incident_id, run_id = _post_incident(conn, incident=incident, api_key=api_key)
-    outcome = run_agent_loop(conn, run_id, llm_client=client, holder=holder)
+    outcome = run_agent_loop(conn, run_id, llm_client=client, holder=holder, tool_names=tool_names)
 
     steps = run_step_store.get_run_steps(conn, run_id)
     search_step = _find_step(steps, "search_memory")
@@ -506,6 +523,7 @@ def run_baseline_comparison(
         api_key=api_key,
         client=memory_client,
         holder=f"{holder_prefix}-memory",
+        tool_names=None,  # every tool offered, including search_memory
     )
 
     no_memory_client = _MeteredLLMClient(NoMemoryLLMClient())
@@ -516,6 +534,7 @@ def run_baseline_comparison(
         api_key=api_key,
         client=no_memory_client,
         holder=f"{holder_prefix}-no-memory",
+        tool_names=NO_MEMORY_TOOL_NAMES,  # search_memory genuinely withheld from toolConfig
     )
 
     logger.info(
@@ -650,6 +669,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 __all__ = [
+    "NO_MEMORY_TOOL_NAMES",
     "ArmResult",
     "BaselineComparisonResult",
     "MemoryAutopilotLLMClient",

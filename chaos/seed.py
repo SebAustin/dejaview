@@ -12,6 +12,15 @@ specifically recalled by name.
 Embeds via the deterministic fake (`agent.fake_client.fake_embed`) by default, so seeding is
 free, offline, and reproducible. Set `AWS_LIVE=1` to embed via real Titan instead — Titan
 access is verified working (PLAN.md §11); Claude/Anthropic access is NOT required to seed.
+
+**Idempotent by default.** `seed_database` tags every incident it creates with a private
+metadata marker and, by default (`reset_existing=True`), first removes any corpus a PRIOR
+call already inserted before seeding fresh (`_reset_seed_corpus`). Repeated calls against the
+SAME already-migrated database therefore replace the corpus 1:1 rather than accumulating
+duplicate near-identical incidents — duplicates were observed (while building
+`chaos/baseline.py`) to push a memory's true procedural fix out of a `search_memory` top-k
+recall window, degrading the memory arm's remediation to quoting the symptom instead of the
+historical fix.
 """
 
 from __future__ import annotations
@@ -29,6 +38,7 @@ from chaos.scenarios import SCENARIOS, ChaosIncident
 from memory import connection as connection_module
 from memory import incident_store, resolution_store, vector_store
 from memory.logging_config import get_logger
+from memory.retry import run_in_txn
 
 logger = get_logger(__name__)
 
@@ -37,6 +47,12 @@ DEFAULT_SEED = 20260720
 DEFAULT_CORPUS_SIZE = 12
 MAX_HISTORY_DAYS = 14
 ANCHOR_DAYS_AGO = 9
+
+#: Private metadata marker `_seed_one` stamps on every incident it creates, so a later
+#: `seed_database` call can find and remove ITS OWN prior corpus (`_reset_seed_corpus`)
+#: without touching incidents a human or the agent created through the real ingest path.
+_SEED_MARKER_KEY = "seeded_by"
+_SEED_MARKER_VALUE = "chaos.seed.seed_database"
 
 # The load-bearing anchor: this exact wording is what `chaos/demo_scenario.py`'s "incident
 # B" is worded to closely match (validated in tests/unit/test_fake_client.py's similarity
@@ -176,7 +192,9 @@ def _seed_one(
         severity=payload.severity,
         title=payload.title,
         description=payload.description,
-        metadata=payload.metadata,
+        # Tag with the seed marker (new dict — never mutate payload.metadata in place) so a
+        # later seed_database call can find and reset exactly this corpus (_reset_seed_corpus).
+        metadata={**payload.metadata, _SEED_MARKER_KEY: _SEED_MARKER_VALUE},
     )
     # Walk the real FR-4 state machine to `resolved` — seed data is honest history, not a
     # backdoor row (open -> diagnosing -> awaiting_human -> resolved).
@@ -236,12 +254,48 @@ def _seed_one(
     )
 
 
+def _reset_seed_corpus(conn: psycopg.Connection) -> int:
+    """Delete every incident (and its resolutions + memories) a PRIOR `seed_database` call
+    inserted into `conn`'s database — identified via the `_SEED_MARKER_KEY` metadata tag
+    `_seed_one` stamps on every seeded incident, never by content matching, so this can never
+    touch a real ingested/human incident that merely happens to share wording.
+
+    This is what makes `seed_database(reset_existing=True)` idempotent: repeated calls
+    against the SAME already-seeded database replace the prior corpus 1:1 instead of
+    layering a second near-identical copy on top of it. Layered duplicates were observed
+    (while building `chaos/baseline.py`) to push a memory's true procedural fix out of a
+    `search_memory` top-k recall window, degrading the memory arm's remediation to quoting
+    the symptom text instead of the historical fix.
+
+    Returns:
+        How many previously-seeded incidents were removed (0 on a fresh database).
+    """
+
+    def _txn(cur: psycopg.Cursor) -> int:
+        cur.execute(
+            "SELECT id FROM dejaview.incidents WHERE metadata->>%s = %s",
+            (_SEED_MARKER_KEY, _SEED_MARKER_VALUE),
+        )
+        seeded_ids = [row[0] for row in cur.fetchall()]
+        if not seeded_ids:
+            return 0
+        cur.execute("DELETE FROM dejaview.resolutions WHERE incident_id = ANY(%s)", (seeded_ids,))
+        cur.execute(
+            "DELETE FROM dejaview.memories WHERE source_incident_id = ANY(%s)", (seeded_ids,)
+        )
+        cur.execute("DELETE FROM dejaview.incidents WHERE id = ANY(%s)", (seeded_ids,))
+        return len(seeded_ids)
+
+    return run_in_txn(conn, _txn)
+
+
 def seed_database(
     conn: psycopg.Connection,
     *,
     seed: int = DEFAULT_SEED,
     corpus_size: int = DEFAULT_CORPUS_SIZE,
     live_embeddings: bool = False,
+    reset_existing: bool = True,
 ) -> list[SeededSummary]:
     """Populate the memory layer with a believable resolved-incident corpus (FR-11).
 
@@ -251,10 +305,20 @@ def seed_database(
             is fixed).
         corpus_size: Total incidents to seed, INCLUDING the fixed anchor (must be >= 1).
         live_embeddings: Embed via real Titan instead of the deterministic fake.
+        reset_existing: When True (the default), first removes any corpus a PRIOR
+            `seed_database` call already inserted into `conn`'s database (`_reset_seed_corpus`)
+            before seeding fresh, so repeated calls against the SAME database are idempotent
+            rather than accumulating duplicate near-identical incidents (see
+            `_reset_seed_corpus`'s docstring for why that matters for recall quality). Pass
+            False only if deliberately layering additional history onto an existing corpus.
 
     Returns:
         One `SeededSummary` per seeded incident, in seed order (anchor first).
     """
+    if reset_existing:
+        removed = _reset_seed_corpus(conn)
+        if removed:
+            logger.info("seed_corpus_reset", incidents_removed=removed)
     seeds = _generate_corpus(seed=seed, corpus_size=corpus_size)
     return [
         _seed_one(conn, seed_incident, live_embeddings=live_embeddings) for seed_incident in seeds
