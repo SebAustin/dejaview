@@ -9,17 +9,19 @@ one transaction by `agent/persist.py::persist_step`, keyed `(run_id, step_index)
 the whole step is durable or none of it is.
 
 **C1b (docs/COCKROACHDB_REVIEW.md robustness review).** `execute_tool` never raises for
-malformed MODEL-supplied input — an unknown tool name, a missing required key, or an
-unparseable value returns an `{"error": ...}` tool result instead, so the model sees its
-mistake and can self-correct on the next turn instead of wedging the whole run (C1). A hard
-raise is reserved for genuine infrastructure failures (a DB error inside `search_memory`'s
-recall or `get_incident`'s lookup, an embedding-call failure) — `agent/loop.py`'s outer
-try/except (C1a) is what turns those into a clean `failed` run rather than a crash.
+malformed MODEL-supplied input — an unknown tool name, a tool withheld from this run's
+`toolConfig` (`allowed_tool_names`), a missing required key, or an unparseable value returns
+an `{"error": ...}` tool result instead, so the model sees its mistake and can self-correct
+on the next turn instead of wedging the whole run (C1). A hard raise is reserved for genuine
+infrastructure failures (a DB error inside `search_memory`'s recall or `get_incident`'s
+lookup, an embedding-call failure) — `agent/loop.py`'s outer try/except (C1a) is what turns
+those into a clean `failed` run rather than a crash.
 """
 
 from __future__ import annotations
 
 import time
+from collections.abc import Collection
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
@@ -62,6 +64,17 @@ class ToolInputError(ValueError):
     """Raised internally for malformed model-supplied tool input (C1b: missing required
     key, wrong type, unparseable value) — caught by `execute_tool` and converted into an
     error tool result instead of propagating.
+    """
+
+
+class ToolWithheldError(ValueError):
+    """Raised internally when the model calls a tool that was NOT offered for this run
+    (`agent.loop.run_agent_loop`'s `tool_names` restricted `toolConfig` to a subset of
+    `TOOL_SPECS`) — caught by `execute_tool` and converted into an error tool result, same
+    C1b discipline as `UnknownToolError`. Defense in depth: a real Bedrock model doesn't
+    have to respect what `toolConfig` offered any more than these deterministic fakes do, so
+    the restriction must also be enforced here, not just by omitting the tool's schema from
+    the Converse request.
     """
 
 
@@ -319,14 +332,20 @@ def _dispatch_tool(
     tool_input: dict[str, Any],
     llm_client: Any,
     similarity_threshold: float,
+    allowed_tool_names: Collection[str] | None,
 ) -> tuple[dict[str, Any], WriteDescriptor]:
     """The actual per-tool logic, split out from `execute_tool` so the latter can wrap this
     ENTIRE dispatch in one try/except (C1b) instead of duplicating error handling per tool.
 
     Raises:
+        ToolWithheldError: `tool_name` wasn't offered for this run (`allowed_tool_names`).
         UnknownToolError: `tool_name` isn't one of the six tools in `TOOL_SPECS`.
         ToolInputError: `tool_input` is missing a required key or has an unparseable value.
     """
+    if allowed_tool_names is not None and tool_name not in allowed_tool_names:
+        raise ToolWithheldError(
+            f"tool {tool_name!r} was withheld from this run's toolConfig and cannot be called"
+        )
     if tool_name == SEARCH_MEMORY:
         return _search_memory(conn, llm_client, tool_input, similarity_threshold)
     if tool_name == GET_INCIDENT:
@@ -376,6 +395,7 @@ def execute_tool(
     tool_input: dict[str, Any],
     llm_client: Any,
     similarity_threshold: float,
+    allowed_tool_names: Collection[str] | None = None,
 ) -> tuple[dict[str, Any], WriteDescriptor]:
     """Execute one tool call: reads only, returns `(result_for_model, write_descriptor)`.
 
@@ -386,6 +406,15 @@ def execute_tool(
     a genuine infrastructure failure (a DB error from `search_memory`/`get_incident`, an
     `llm_client.embed` failure) propagates as a real exception, for `agent/loop.py`'s outer
     try/except (C1a) to turn into a clean `failed` run.
+
+    Args:
+        allowed_tool_names: The tool names actually offered to the model this run (mirrors
+            whatever `toolConfig` the Converse call itself used — see
+            `agent.loop.run_agent_loop`'s `tool_names`). `None` (the default, and every
+            existing call site's behavior) means "no restriction — all of `TOOL_SPECS`."
+            A `tool_name` outside this set is rejected the same way an unknown tool name is
+            (`ToolWithheldError`, C1b) rather than being dispatched — defense in depth
+            against a model that calls a withheld tool anyway.
     """
     safe_input = tool_input if isinstance(tool_input, dict) else {}
     try:
@@ -396,8 +425,9 @@ def execute_tool(
             tool_input=safe_input,
             llm_client=llm_client,
             similarity_threshold=similarity_threshold,
+            allowed_tool_names=allowed_tool_names,
         )
-    except (UnknownToolError, ToolInputError) as exc:
+    except (UnknownToolError, ToolInputError, ToolWithheldError) as exc:
         logger.warning(
             "tool_input_rejected",
             tool_name=tool_name,
@@ -417,6 +447,7 @@ __all__ = [
     "TERMINAL_RUN_TARGET_STATES",
     "TOOL_SPECS",
     "ToolInputError",
+    "ToolWithheldError",
     "UnknownToolError",
     "WriteDescriptor",
     "execute_tool",

@@ -13,7 +13,7 @@ from uuid import UUID
 import psycopg
 import pytest
 
-from agent.fake_client import FakeLLMClient, tool_use_turn
+from agent.fake_client import FakeLLMClient, end_turn, tool_use_turn
 from agent.loop import run_agent_loop
 from memory import event_store, incident_store, run_step_store, run_store
 
@@ -126,6 +126,98 @@ def test_unknown_tool_name_survives_and_run_does_not_wedge(db_conn: psycopg.Conn
     first_result = first_result[0] if isinstance(first_result, list) else first_result
     assert first_result["error"] is True
     assert "delete_everything" in first_result["message"]
+
+
+# --- `tool_names` withholding is a REAL control, not a structural one: the schema is
+# --- genuinely absent from toolConfig, and a model that calls the withheld tool anyway gets
+# --- an error result with NO vector recall performed (defense in depth, C1b). --------------
+
+
+def test_run_agent_loop_rejects_unknown_tool_names(db_conn: psycopg.Connection) -> None:
+    _incident, run = _make_incident_and_run(db_conn)
+    llm = FakeLLMClient([end_turn("should never be called")])
+
+    with pytest.raises(ValueError, match="unknown tool_names"):
+        run_agent_loop(
+            db_conn, run.id, llm_client=llm, holder="h1", tool_names=frozenset({"not_a_tool"})
+        )
+
+    # Nothing was claimed/mutated — the boundary check fails before any lease is taken.
+    assert llm.call_count == 0
+    assert run_store.get_run(db_conn, run.id).locked_by is None
+
+
+def test_search_memory_withheld_from_tool_config_and_a_model_calling_it_anyway_gets_an_error(
+    db_conn: psycopg.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The genuine no-memory control `chaos/baseline.py` now relies on: `tool_names` must
+    actually narrow what's offered to `llm_client.converse()` (not just rely on a
+    well-behaved fake client never emitting the call), AND `execute_tool` must refuse the
+    tool even if a model calls it anyway — a real Bedrock model doesn't have to respect
+    `toolConfig` any more than these deterministic fakes do.
+    """
+    _incident, run = _make_incident_and_run(db_conn)
+
+    def _recall_must_not_be_called(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("vector_store.recall must never run when search_memory is withheld")
+
+    # Proves "no vector recall occurred" directly, rather than just inferring it from the
+    # tool result shape.
+    monkeypatch.setattr("agent.tools.vector_store.recall", _recall_must_not_be_called)
+
+    # A model that (wrongly) tries to call search_memory anyway, despite it being withheld.
+    inner = FakeLLMClient(
+        [
+            tool_use_turn([("search_memory", {"query_text": "connection pool exhausted"})]),
+            tool_use_turn([("mark_state", {"new_state": "failed", "reason": "withheld tool"})]),
+        ]
+    )
+    recording = _ToolConfigRecordingClient(inner)
+    no_memory_tools = frozenset(
+        {"get_incident", "append_event", "propose_diagnosis", "propose_remediation", "mark_state"}
+    )
+
+    outcome = run_agent_loop(
+        db_conn, run.id, llm_client=recording, holder="h1", tool_names=no_memory_tools
+    )
+
+    # 1. search_memory's schema was genuinely never offered to the model.
+    assert recording.tools_offered
+    for offered in recording.tools_offered:
+        assert "search_memory" not in {spec["toolSpec"]["name"] for spec in offered}
+
+    # 2. The run does not wedge — it finalizes cleanly despite the withheld-tool attempt.
+    assert outcome.status == "finalized"
+    assert outcome.final_incident_state == "failed"
+    final_run = run_store.get_run(db_conn, run.id)
+    assert final_run.status != "running"
+    assert final_run.locked_by is None
+
+    # 3. The model's search_memory attempt got an error tool result, not a real recall.
+    steps = run_step_store.get_run_steps(db_conn, run.id)
+    first_result = steps[0].tool_result
+    first_result = first_result[0] if isinstance(first_result, list) else first_result
+    assert first_result["error"] is True
+    assert "search_memory" in first_result["message"]
+    assert "matches" not in first_result
+
+
+class _ToolConfigRecordingClient:
+    """Wraps a real `LLMClient`; records the `tools` argument every `converse()` call
+    actually received, so a test can assert on what `toolConfig` a model was genuinely
+    offered — not just on the fake client's own choice of what to call.
+    """
+
+    def __init__(self, inner: FakeLLMClient) -> None:
+        self._inner = inner
+        self.tools_offered: list[list[dict[str, Any]]] = []
+
+    def embed(self, text: str) -> list[float]:
+        return self._inner.embed(text)
+
+    def converse(self, *, tools: list[dict[str, Any]], **kwargs: Any):
+        self.tools_offered.append(tools)
+        return self._inner.converse(tools=tools, **kwargs)
 
 
 # --- C1a: a genuine infrastructure failure (Bedrock, DB) ends the run `failed`, never

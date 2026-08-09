@@ -24,7 +24,7 @@ nothing — see `infra/template.yaml`'s `EventInvokeConfig` for the complementar
 from __future__ import annotations
 
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from uuid import UUID
 
 import psycopg
@@ -50,6 +50,34 @@ logger = get_logger(__name__)
 #: duplicate/late invocation for such a run must exit without calling Bedrock again.
 TERMINAL_RUN_STATUSES = run_store.VALID_STATUSES - {"running"}
 
+#: Every tool name `TOOL_SPECS` defines — the universe `tool_names` is validated against.
+_ALL_TOOL_NAMES = frozenset(spec["toolSpec"]["name"] for spec in TOOL_SPECS)
+
+
+def _resolve_offered_tools(
+    tool_names: Collection[str] | None,
+) -> tuple[list[dict], frozenset[str]]:
+    """Narrow `TOOL_SPECS` to the subset `tool_names` selects (`None` = every tool, the
+    default and every pre-existing call site's behavior — full backward compatibility).
+
+    This is what makes a "no-memory" comparison arm (`chaos/baseline.py`) a REAL experimental
+    control rather than a structural one: the restricted tool list is what's actually handed
+    to `llm_client.converse()`'s `tools` argument below, so `search_memory`'s schema is
+    genuinely absent from `toolConfig` — not just "the fake client chooses not to call it."
+
+    Raises:
+        ValueError: `tool_names` names a tool outside `TOOL_SPECS` (fail fast at the
+            boundary, before any lease is claimed).
+    """
+    if tool_names is None:
+        return TOOL_SPECS, _ALL_TOOL_NAMES
+    requested = frozenset(tool_names)
+    unknown = requested - _ALL_TOOL_NAMES
+    if unknown:
+        raise ValueError(f"unknown tool_names: {sorted(unknown)}")
+    offered = [spec for spec in TOOL_SPECS if spec["toolSpec"]["name"] in requested]
+    return offered, requested
+
 
 def _next_status_for(descriptor: WriteDescriptor) -> str:
     if descriptor.target_state == "awaiting_human":
@@ -72,6 +100,7 @@ def run_agent_loop(
     temperature: float = config.TEMPERATURE,
     deadline: float | None = None,
     invoke_continuation: Callable[[UUID], None] | None = None,
+    tool_names: Collection[str] | None = None,
 ) -> LoopOutcome:
     """Run (or resume) one agent triage loop for `run_id` (PLAN.md §4.2).
 
@@ -94,10 +123,21 @@ def run_agent_loop(
             budget, or a lost lease (H2), without finalizing, so a fresh invocation can
             resume. `None` (the default) means "don't self-invoke" — the caller (e.g. a
             test) checks `LoopOutcome.status` and drives the next invocation itself.
+        tool_names: Which `agent.tools.TOOL_SPECS` tool names to actually offer the model
+            this run — genuinely narrows the `toolConfig` handed to `llm_client.converse()`,
+            not just a hint. `None` (the default, and every pre-existing caller's behavior)
+            offers every tool. A restricted set is what lets `chaos/baseline.py`'s no-memory
+            comparison arm withhold `search_memory` for real, instead of relying on a fake
+            client's own good behavior; `agent/tools.py::execute_tool` also refuses a
+            withheld tool the model calls anyway (defense in depth).
 
     Returns:
         A `LoopOutcome` describing what happened.
+
+    Raises:
+        ValueError: `tool_names` names a tool outside `agent.tools.TOOL_SPECS`.
     """
+    offered_tools, offered_tool_names = _resolve_offered_tools(tool_names)
     run = run_store.claim_lease(conn, run_id, holder, lease_seconds=lease_seconds)
     if run is None:
         logger.info("agent_loop_lease_not_acquired", run_id=str(run_id), holder=holder)
@@ -139,7 +179,7 @@ def run_agent_loop(
 
         resp = llm_client.converse(
             messages=messages,
-            tools=TOOL_SPECS,
+            tools=offered_tools,
             system=system_prompt,
             max_tokens=max_tokens,
             temperature=temperature,
@@ -216,6 +256,7 @@ def run_agent_loop(
                         tool_input=block.input,
                         llm_client=llm_client,
                         similarity_threshold=similarity_threshold,
+                        allowed_tool_names=offered_tool_names,
                     ),
                 )
                 for block in resp.tool_uses

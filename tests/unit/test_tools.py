@@ -159,6 +159,43 @@ def test_execute_tool_returns_error_result_on_malformed_input_instead_of_raising
     assert descriptor.kind == "none"
 
 
+def test_execute_tool_returns_error_result_when_tool_is_withheld_for_this_run() -> None:
+    """Defense in depth for `agent.loop.run_agent_loop`'s `tool_names`: a tool NOT in
+    `allowed_tool_names` is rejected the same way an unknown tool name is — an error tool
+    result, never a raise, never dispatched — even though `search_memory` is otherwise a
+    perfectly valid tool.
+    """
+    result, descriptor = execute_tool(
+        conn=None,
+        incident_id=_INCIDENT_ID,
+        tool_name=SEARCH_MEMORY,
+        tool_input={"query_text": "pool exhausted"},
+        llm_client=None,
+        similarity_threshold=0.75,
+        allowed_tool_names=frozenset({MARK_STATE}),
+    )
+    assert result["error"] is True
+    assert "search_memory" in result["message"]
+    assert descriptor.kind == "none"
+
+
+def test_execute_tool_allows_every_tool_when_allowed_tool_names_is_none() -> None:
+    """`allowed_tool_names=None` (the default — every pre-existing call site) means "no
+    restriction," so an ordinary tool call is dispatched normally rather than withheld.
+    """
+    result, descriptor = execute_tool(
+        conn=None,
+        incident_id=_INCIDENT_ID,
+        tool_name=MARK_STATE,
+        tool_input={"new_state": "failed", "reason": "because"},
+        llm_client=None,
+        similarity_threshold=0.75,
+        allowed_tool_names=None,
+    )
+    assert result == {"accepted": True, "new_state": "failed"}
+    assert descriptor.kind == "state_change"
+
+
 def test_execute_tool_tolerates_a_non_dict_tool_input() -> None:
     """A model response with a garbled (non-object) tool input must not crash `execute_tool`
     — it's treated as an empty input, which then fails required-key validation cleanly.
