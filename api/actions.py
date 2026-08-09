@@ -168,8 +168,10 @@ def handle_apply_fix(
 
     Raises:
         NotFoundError: no such incident (404).
-        ConflictError: no remediation has been proposed yet, or the current state can't
-            transition to `mitigated` (409).
+        ConflictError: no remediation has been proposed yet (409, carries the incident's
+            current state as `current_state`), or the current state can't transition to
+            `mitigated` (409, via `incident_store.update_incident_state`'s own
+            `InvalidTransitionError`, mapped separately in the router).
     """
     authenticate(headers)
     parsed_id = _parse_incident_id(incident_id)
@@ -181,7 +183,7 @@ def handle_apply_fix(
     events = list(event_store.list_events(conn, parsed_id))
     diagnosis = _extract_diagnosis(events)
     if diagnosis is None or not diagnosis.get("remediation_text"):
-        raise ConflictError("no proposed remediation to apply yet")
+        raise ConflictError("no proposed remediation to apply yet", current_state=incident.state)
 
     incident_store.update_incident_state(conn, parsed_id, "mitigated")
     event_store.append_event(
@@ -213,13 +215,19 @@ def handle_abandon_incident(
     target already reachable from every non-terminal state
     (`memory/state_transitions.py::ALLOWED_TRANSITIONS` — `open`, `diagnosing`,
     `awaiting_human`, and `mitigated` all already allow `-> stale`), so this endpoint never
-    needs its own bespoke transition rule and can never itself 409 except when the incident
-    is already terminal (already `resolved`/`failed`/`stale`).
+    needs its own bespoke transition rule. VERIFIED live: abandoning an ALREADY-`stale`
+    incident is a 200, not a 409 — `stale -> stale` is a self-transition, and
+    `memory/state_transitions.py::is_noop_transition` treats a self-transition as an
+    idempotent no-op even from a terminal state (that's what makes replaying a checkpointed
+    `mark_state` step safe, and it applies here too, deliberately or not). This endpoint can
+    only itself 409 when the incident is already `resolved` or `failed` — the two terminal
+    states `stale` is NOT one of.
 
     Raises:
         NotFoundError: no such incident (404).
-        ConflictError: the incident is already terminal — bubbles up from
+        ConflictError: the incident is already `resolved` or `failed` — bubbles up from
             `memory.state_transitions.InvalidTransitionError`, mapped in the router (409).
+            Abandoning an already-`stale` incident is NOT an error (200, no-op — see above).
     """
     authenticate(headers)
     parsed_id = _parse_incident_id(incident_id)

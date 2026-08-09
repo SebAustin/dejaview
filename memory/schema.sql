@@ -57,6 +57,18 @@ CREATE TABLE IF NOT EXISTS dejaview.incident_events (
   CONSTRAINT incident_events_run_step_type_unique UNIQUE (run_id, step_index, event_type, ordinal) WHERE run_id IS NOT NULL
 );
 
+-- Forward-only upgrade guard for the H3 fix above (VERIFIED gap: `CREATE TABLE IF NOT
+-- EXISTS` is a no-op against a table that already exists, so a cluster migrated BEFORE
+-- commit 7000e62 added `ordinal` would keep the pre-ordinal shape forever — a fresh cluster
+-- created from this file already has the column, so these statements are then no-ops
+-- against it, not just against a re-run). Idempotent: `ADD COLUMN IF NOT EXISTS` and
+-- `DROP CONSTRAINT IF EXISTS` + `CREATE UNIQUE INDEX IF NOT EXISTS` are all safe to
+-- re-execute any number of times, in any order relative to the CREATE TABLE above.
+ALTER TABLE dejaview.incident_events ADD COLUMN IF NOT EXISTS ordinal INT8 NOT NULL DEFAULT 0;
+ALTER TABLE dejaview.incident_events DROP CONSTRAINT IF EXISTS incident_events_run_step_type_unique;
+CREATE UNIQUE INDEX IF NOT EXISTS incident_events_run_step_type_unique
+  ON dejaview.incident_events (run_id, step_index, event_type, ordinal) WHERE run_id IS NOT NULL;
+
 -- Semantic memory (FR-3/FR-6). kind = episodic (incident summary) | procedural (what fixed it).
 CREATE TABLE IF NOT EXISTS dejaview.memories (
   id                 UUID PRIMARY KEY DEFAULT gen_random_uuid(),

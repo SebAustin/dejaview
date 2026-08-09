@@ -102,6 +102,41 @@ def get_run(conn: psycopg.Connection, run_id: UUID) -> AgentRun | None:
     return _row_to_run(row) if row else None
 
 
+def find_orphaned_runs(conn: psycopg.Connection, *, limit: int = 100) -> list[AgentRun]:
+    """Read-only: every run whose lease expired while `status` was still `running`
+    (`agent/sweeper.py`'s residual-risk backstop — the one orphaning mode
+    `agent/loop.py`'s own try/except guards CANNOT catch, since it covers Python
+    exceptions and this covers the whole container dying with none raised: OOM-killed,
+    SIGKILL, a mid-invocation deploy).
+
+    Deliberately excludes a run that was created but never yet claimed
+    (`locked_until IS NULL`) — that's the ordinary "about to start" state, not an orphan.
+    A run with a live, unexpired lease is never selected, so this can never race a
+    container that's genuinely still working; `claim_lease`'s own fence is what makes it
+    safe to hand any result straight to a fresh invocation without further coordination.
+
+    Args:
+        conn: An open psycopg connection.
+        limit: Cap on rows returned per sweep, so one pass can't unboundedly fan out
+            re-invocations.
+    """
+
+    def _read(cur: psycopg.Cursor) -> list[tuple[Any, ...]]:
+        cur.execute(
+            f"""
+            SELECT {_SELECT_COLUMNS} FROM dejaview.agent_runs
+            WHERE status = 'running' AND locked_until IS NOT NULL AND locked_until < now()
+            ORDER BY locked_until ASC
+            LIMIT %s
+            """,
+            (limit,),
+        )
+        return cur.fetchall()
+
+    rows = run_read(conn, _read, row_factory=tuple_row)
+    return [_row_to_run(row) for row in rows]
+
+
 def get_latest_run_for_incident(conn: psycopg.Connection, incident_id: UUID) -> AgentRun | None:
     """Fetch the most recently created agent run for an incident (FR-9 detail view),
     or None if the incident has no runs yet (read-only)."""

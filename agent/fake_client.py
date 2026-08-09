@@ -91,14 +91,30 @@ def end_turn(text: str, *, input_tokens: int = 100, output_tokens: int = 50) -> 
     )
 
 
-class ScriptExhaustedError(RuntimeError):
-    """The agent loop called `converse()` more times than the test scripted."""
+class ScriptExhaustedError(BaseException):
+    """The agent loop called `converse()` more times than the test scripted.
+
+    Deliberately a `BaseException` subclass, NOT `Exception`/`RuntimeError`: this signals a
+    TEST-AUTHORING bug (the test under-scripted `FakeLLMClient`), not a production Bedrock
+    failure, so it must never be silently swallowed by `agent/loop.py`'s `except Exception:`
+    C1a guard (or any other broad handler, present or future) the way a genuine converse()
+    failure legitimately is — it needs to surface as a loud pytest failure, not a `"failed"`
+    `LoopOutcome`.
+    """
 
 
-class SimulatedCrashError(RuntimeError):
+class SimulatedCrashError(BaseException):
     """Raised by `FakeLLMClient.converse()` when `crash_after` is reached — simulates a
     Lambda dying mid-invocation (e.g. OOM-killed, timed out, deployment interrupt) so
     resumability tests can assert steps `0..k-1` are durable and step `k` is safely retried.
+
+    Deliberately a `BaseException` subclass, NOT `Exception`/`RuntimeError` — the entire
+    point is to model something no exception handler in real Python would ever observe (the
+    process just vanishes). It must escape `agent/loop.py`'s `except Exception:` C1a guard
+    around `converse()` (present or future) exactly like `SystemExit`/`KeyboardInterrupt`
+    escapes a broad handler, rather than being treated as a catchable, checkpoint-and-recover
+    Bedrock failure — that would defeat the entire purpose of this class, which is to prove
+    resumability works when NOTHING catches the failure.
     """
 
 
@@ -118,6 +134,7 @@ class FakeLLMClient:
         *,
         crash_after: int | None = None,
         raise_on_embed: BaseException | None = None,
+        raise_on_converse: BaseException | None = None,
     ) -> None:
         self.script = list(script or [])
         self.call_count = 0  # every attempt, success or crash
@@ -133,6 +150,16 @@ class FakeLLMClient:
         #: (SECURITY.md §8 robustness review: "a Bedrock exception raised
         #: mid-loop must end the run `failed`, not wedge it `running`").
         self.raise_on_embed = raise_on_embed
+        #: If set, EVERY `converse()` call raises this exception instead of returning a
+        #: scripted result — simulates a genuine, catchable Bedrock failure at the loop's
+        #: single most likely production failure surface (a `ThrottlingException`, a
+        #: connect/read timeout, `agent/bedrock_client.py`'s own `BedrockResponseError`).
+        #: Before this field existed, NO test could express "converse() itself raises" —
+        #: exactly the coverage gap that let the CRITICAL unguarded-converse() defect (a
+        #: live-verified escaped exception, run left `status='running'`) go undetected.
+        #: Unlike `crash_after`, this is a catchable exception a real `try/except` around
+        #: `converse()` is expected to handle, not a simulated container death.
+        self.raise_on_converse = raise_on_converse
         self._lock = threading.Lock()
 
     def embed(self, text: str) -> list[float]:
@@ -154,6 +181,8 @@ class FakeLLMClient:
             self.call_count += 1
             if self.crash_after is not None and attempt == self.crash_after:
                 raise SimulatedCrashError(f"simulated crash on converse() attempt #{attempt + 1}")
+            if self.raise_on_converse is not None:
+                raise self.raise_on_converse
             index = self._next_script_index
             if index >= len(self.script):
                 raise ScriptExhaustedError(

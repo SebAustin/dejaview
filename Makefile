@@ -1,4 +1,4 @@
-.PHONY: sync lint format format-check test-unit test-integration test coverage audit ci migrate smoke-bedrock api-local seed demo-local baseline build-ApiFunction build-AgentFunction
+.PHONY: sync lint format format-check test-unit test-integration test coverage audit ci migrate smoke-bedrock api-local seed demo-local baseline build-ApiFunction build-AgentFunction build-SweeperFunction
 
 # One-time / per-dependency-change environment sync.
 sync:
@@ -93,6 +93,16 @@ build-ApiFunction:
 
 # agent/handler.py + agent/loop.py never import api/ — no need to ship it here.
 build-AgentFunction:
+	python3 -m pip install -r requirements.txt \
+		--platform manylinux2014_x86_64 --implementation cp --python-version 3.13 \
+		--abi cp313 --only-binary=:all: -t "$(ARTIFACTS_DIR)"
+	cp -r agent "$(ARTIFACTS_DIR)/agent"
+	cp -r memory "$(ARTIFACTS_DIR)/memory"
+
+# agent/sweeper_handler.py needs the exact same agent/+memory/ footprint as AgentFunction —
+# a separate target only because SAM's makefile BuildMethod requires one literally named
+# build-<LogicalId> (infra/template.yaml SweeperFunction).
+build-SweeperFunction:
 	python3 -m pip install -r requirements.txt \
 		--platform manylinux2014_x86_64 --implementation cp --python-version 3.13 \
 		--abi cp313 --only-binary=:all: -t "$(ARTIFACTS_DIR)"

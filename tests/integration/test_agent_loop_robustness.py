@@ -224,6 +224,86 @@ class _ToolConfigRecordingClient:
 # --- leaves it `running`. ---------------------------------------------------------------
 
 
+def test_bedrock_converse_exception_ends_run_failed_with_lease_released(
+    db_conn: psycopg.Connection,
+) -> None:
+    """The CRITICAL defect a solution-verifier live-reproduced: `llm_client.converse()`
+    itself raising (a Bedrock `ThrottlingException`, a connect/read timeout, M8's own
+    `BedrockResponseError`) was UNGUARDED — the exception escaped `run_agent_loop`
+    entirely, leaving `status='running'` with a still-held lease and no recovery path. The
+    verifier's exact repro: a real local CockroachDB, an `LLMClient` whose `converse()`
+    raises `RuntimeError("Bedrock ThrottlingException: rate exceeded")` -> "exception
+    escaped run_agent_loop", "final run status: running", "final locked_by: h1". This test
+    asserts the opposite of every one of those three observations.
+    """
+    _incident, run = _make_incident_and_run(db_conn)
+    llm = FakeLLMClient(
+        raise_on_converse=RuntimeError("Bedrock ThrottlingException: rate exceeded")
+    )
+
+    outcome = run_agent_loop(db_conn, run.id, llm_client=llm, holder="h1")  # must not raise
+
+    assert outcome.status == "failed"
+    final_run = run_store.get_run(db_conn, run.id)
+    assert final_run.status == "failed"
+    assert final_run.status != "running"
+    assert final_run.locked_by is None  # lease released, not left dangling
+
+    events = event_store.list_events(db_conn, run.incident_id)
+    error_events = [e for e in events if e.payload.get("kind") == "step_error"]
+    assert len(error_events) == 1
+    assert "ThrottlingException" in error_events[0].payload["message"]
+
+
+def test_missing_incident_ends_run_failed_with_lease_released(
+    db_conn: psycopg.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """`agent/loop.py` treats `incident_store.get_incident` returning `None` (a
+    data-integrity boundary that should be unreachable through this app's own code paths —
+    incidents are never deleted, and `agent_runs.incident_id` has its own DB-level FK) as
+    another failure surface the run must never be left `running` for. Monkeypatches
+    `get_incident` directly rather than bypassing the real FK constraint, since defeating
+    `agent_runs.incident_id`'s own FK isn't something this app ever legitimately needs to
+    do to exercise this path.
+    """
+    _incident, run = _make_incident_and_run(db_conn)
+    monkeypatch.setattr("agent.loop.incident_store.get_incident", lambda *_a, **_k: None)
+    llm = FakeLLMClient([])
+
+    outcome = run_agent_loop(db_conn, run.id, llm_client=llm, holder="h1")  # must not raise
+
+    assert outcome.status == "failed"
+    final_run = run_store.get_run(db_conn, run.id)
+    assert final_run.status == "failed"
+    assert final_run.locked_by is None
+    assert llm.call_count == 0  # never reached Converse
+
+
+def test_failure_rebuilding_messages_before_first_converse_ends_run_failed(
+    db_conn: psycopg.Connection, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A genuine infra failure in the pre-loop setup (fetching checkpointed steps,
+    rebuilding message history, building the system prompt) — all BEFORE the first
+    Converse call and previously outside any try/except — must also never leave the run
+    `running`.
+    """
+    _incident, run = _make_incident_and_run(db_conn)
+
+    def _boom(*_args: Any, **_kwargs: Any) -> None:
+        raise psycopg.OperationalError("simulated connection reset rebuilding messages")
+
+    monkeypatch.setattr("agent.loop.run_step_store.get_run_steps", _boom)
+    llm = FakeLLMClient([])
+
+    outcome = run_agent_loop(db_conn, run.id, llm_client=llm, holder="h1")  # must not raise
+
+    assert outcome.status == "failed"
+    final_run = run_store.get_run(db_conn, run.id)
+    assert final_run.status == "failed"
+    assert final_run.locked_by is None
+    assert llm.call_count == 0  # never reached Converse
+
+
 def test_bedrock_embed_exception_mid_loop_ends_run_failed_with_lease_released(
     db_conn: psycopg.Connection,
 ) -> None:

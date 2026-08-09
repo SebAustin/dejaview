@@ -79,6 +79,48 @@ def test_release_lease_then_allows_a_new_claimant(db_conn: psycopg.Connection) -
     assert reclaimed.locked_by == "holder-B"
 
 
+# --- find_orphaned_runs (agent/sweeper.py's residual-risk backstop query) -----------------
+
+
+def test_find_orphaned_runs_selects_a_running_row_with_an_expired_lease(
+    db_conn: psycopg.Connection,
+) -> None:
+    run = _make_run(db_conn)
+    run_store.claim_lease(db_conn, run.id, "holder-A", lease_seconds=0)
+    time.sleep(0.05)  # let the zero-second lease expire without any exception ever raising
+
+    orphaned = run_store.find_orphaned_runs(db_conn)
+
+    assert [r.id for r in orphaned] == [run.id]
+    assert orphaned[0].locked_by == "holder-A"  # untouched — the sweeper only reads
+
+
+def test_find_orphaned_runs_excludes_a_run_with_a_live_lease(db_conn: psycopg.Connection) -> None:
+    run = _make_run(db_conn)
+    run_store.claim_lease(db_conn, run.id, "holder-A", lease_seconds=90)
+
+    assert run_store.find_orphaned_runs(db_conn) == []
+
+
+def test_find_orphaned_runs_excludes_a_run_never_yet_claimed(db_conn: psycopg.Connection) -> None:
+    # A freshly created run is `status='running'` with no lease ever taken
+    # (`locked_until IS NULL`) — the ordinary "about to start" state, not an orphan.
+    _make_run(db_conn)
+
+    assert run_store.find_orphaned_runs(db_conn) == []
+
+
+def test_find_orphaned_runs_excludes_a_terminal_run_with_an_expired_lease(
+    db_conn: psycopg.Connection,
+) -> None:
+    run = _make_run(db_conn)
+    run_store.claim_lease(db_conn, run.id, "holder-A", lease_seconds=0)
+    run_store.advance_step(db_conn, run.id, step_index=1, status="completed")
+    time.sleep(0.05)
+
+    assert run_store.find_orphaned_runs(db_conn) == []
+
+
 def test_two_concurrent_claimants_exactly_one_wins(crdb_dsn: str) -> None:
     """Real thread-level race on separate connections — the actual double-delivery shape."""
     setup_conn = connection_module.connect(dsn=crdb_dsn, autocommit=False)

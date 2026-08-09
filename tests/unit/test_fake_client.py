@@ -102,6 +102,23 @@ def test_fake_llm_client_crash_after_raises_simulated_crash_once() -> None:
     assert client.call_count == 2
 
 
+def test_fake_llm_client_raise_on_converse_raises_every_call() -> None:
+    """Before `raise_on_converse` existed, no test could express "converse() itself
+    raises" — exactly the coverage gap that let the CRITICAL unguarded-converse() defect
+    (agent/loop.py) go undetected. Unlike `crash_after` (a one-shot simulated container
+    death), this is a persistent, catchable exception a real `try/except` around
+    `converse()` is expected to handle.
+    """
+    exc = RuntimeError("Bedrock ThrottlingException: rate exceeded")
+    client = FakeLLMClient(raise_on_converse=exc)
+
+    with pytest.raises(RuntimeError, match="ThrottlingException"):
+        client.converse(messages=[], tools=[], system="", max_tokens=10, temperature=0)
+    with pytest.raises(RuntimeError, match="ThrottlingException"):
+        client.converse(messages=[], tools=[], system="", max_tokens=10, temperature=0)
+    assert client.call_count == 2
+
+
 def test_fake_llm_client_records_call_args() -> None:
     client = FakeLLMClient([end_turn("x")])
     client.converse(

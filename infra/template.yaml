@@ -51,6 +51,15 @@ Parameters:
     Default: 8
     Description: PLAN.md §4 — bounded Converse round-trips per agent-loop invocation.
 
+  SweeperScheduleExpression:
+    Type: String
+    Default: rate(5 minutes)
+    Description: >-
+      Residual-risk backstop (verifier finding, SECURITY.md §8 H2 note "no sweeper exists"):
+      how often SweeperFunction scans for agent_runs orphaned by a container dying with no
+      Python exception (agent/sweeper.py). 5 minutes comfortably clears LEASE_DURATION_SECONDS
+      (90s) + a full 900s Timeout without spamming CloudWatch/Lambda invocations for a demo.
+
   BudgetLimitUsd:
     Type: Number
     Default: 10
@@ -171,16 +180,24 @@ Resources:
       Role: !GetAtt AgentFunctionRole.Arn
       # H4 (SECURITY.md §8 robustness review): this function is invoked ONLY
       # asynchronously (the api Lambda's Invoke and its own self-invoke continuation), so
-      # without this it inherits Lambda's async-invoke defaults — 2 retries, no DLQ. Every
-      # unrecoverable failure (post-C1, a run that legitimately checkpointed itself `failed`
-      # and released its lease, or a failure so severe even that checkpoint didn't land) was
-      # silently discarded after burning up to 3x identical Bedrock spend on the SAME
-      # deterministic crash. `MaximumRetryAttempts: 0` — a lease-guarded, checkpointed
-      # failure gains nothing from an async retry (C1 already makes the checkpoint terminal,
-      # not transient) — and every failed invocation now lands in `AgentFunctionDlq` for
-      # forensics instead of vanishing into a CloudWatch line.
+      # without this it inherits Lambda's async-invoke defaults — 2 retries, no DLQ.
+      # `MaximumRetryAttempts: 1` (revised from the original H4 fix's `0`, now that the
+      # CRITICAL converse()-unguarded defect is fixed — `agent/loop.py`'s try/except around
+      # every Bedrock/DB call means a step-level failure ALWAYS checkpoints the run terminal
+      # (`status='failed'`) and releases the lease before this invocation returns). A retry
+      # against an already-terminal run is now cheap, not wasteful: `run_agent_loop`'s own
+      # `TERMINAL_RUN_STATUSES` check exits at `already_terminal` before ever calling
+      # Bedrock again — so the retry costs one extra invocation, zero extra model spend, in
+      # the common case. The one case a retry genuinely helps: the DOUBLE failure where even
+      # `agent/loop_recovery.py::abandon_run_on_error`'s own failure-checkpoint attempt
+      # didn't land (e.g. CockroachDB itself was transiently unreachable) — the lease is
+      # still released, but the run is left `running` un-checkpointed; a single retry gets a
+      # fresh chance to claim it and land a real checkpoint once the blip passes, instead of
+      # depending solely on `SweeperFunction` (below) to notice on its next scheduled pass.
+      # `AgentFunctionDlq` still receives every invocation that fails BOTH
+      # attempts, for forensics.
       EventInvokeConfig:
-        MaximumRetryAttempts: 0
+        MaximumRetryAttempts: 1
         DestinationConfig:
           OnFailure:
             Type: SQS
@@ -331,7 +348,7 @@ Resources:
       AlarmName: !Sub dejaview-agent-dlq-depth-${Stage}
       AlarmDescription: >-
         A poison agent run landed in the DLQ (H4) — the agent Lambda failed an async
-        invocation and gave up (MaximumRetryAttempts: 0). Investigate the run in
+        invocation and exhausted its retry (MaximumRetryAttempts: 1). Investigate the run in
         agent_run_steps/incident_events before it's assumed the demo is healthy.
       Namespace: AWS/SQS
       MetricName: ApproximateNumberOfMessagesVisible
@@ -345,6 +362,73 @@ Resources:
       ComparisonOperator: GreaterThanOrEqualToThreshold
       TreatMissingData: notBreaching
       AlarmActions: [!Ref OpsAlertsTopic]
+
+  # ---------------------------------------------------------------------------------------
+  # agent/sweeper.py — residual-risk backstop (verifier finding: "H2's own notes confirm
+  # there is no sweeper for status='running' AND locked_until < now()"). Covers the ONE
+  # orphaning mode agent/loop.py's own try/except guard structurally cannot catch: the
+  # Lambda container dying with no Python exception at all (OOM-killed, a hard kill past
+  # Timeout: 900, a deploy interrupting an in-flight invocation). Runs on a fixed schedule,
+  # independent of both AgentFunction and ApiFunction, and only ever async-invokes
+  # AgentFunction for a run whose lease has ALREADY expired — never races a live container.
+  # ---------------------------------------------------------------------------------------
+  SweeperFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      FunctionName: !Sub dejaview-sweeper-${Stage}
+      CodeUri: ../
+      Handler: agent.sweeper_handler.lambda_handler
+      Description: Reclaims agent_runs orphaned by a Lambda container dying mid-step, by re-invoking AgentFunction so its own lease/checkpoint guard takes over (PLAN.md §4.3 residual-risk backstop).
+      Timeout: 60
+      ReservedConcurrentExecutions: 1 # one sweep at a time is plenty; never needs to scale
+      Role: !GetAtt SweeperFunctionRole.Arn
+      Events:
+        Schedule:
+          Type: Schedule
+          Properties:
+            Schedule: !Ref SweeperScheduleExpression
+            Enabled: true
+      Environment:
+        Variables:
+          DATABASE_URL: !Sub "{{resolve:ssm-secure:/dejaview/${Stage}/database_url:${DatabaseUrlSsmParameterVersion}}}"
+          AGENT_FUNCTION_NAME: !Ref AgentFunction
+    Metadata:
+      # Reuses AgentFunction's exact agent/+memory/ footprint (Makefile `build-SweeperFunction`
+      # target — a separate target because SAM's makefile BuildMethod requires a target
+      # literally named build-<LogicalId>, but its body is intentionally identical).
+      BuildMethod: makefile
+
+  SweeperFunctionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub dejaview-sweeper-role-${Stage}
+      AssumeRolePolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Principal: { Service: lambda.amazonaws.com }
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: dejaview-sweeper-ssm-read
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              - Sid: ReadSecretsOnly
+                Effect: Allow
+                Action: ssm:GetParameter
+                Resource: !Sub "arn:${AWS::Partition}:ssm:${AWS::Region}:${AWS::AccountId}:parameter/dejaview/${Stage}/*"
+        - PolicyName: dejaview-sweeper-invoke-agent
+          PolicyDocument:
+            Version: "2012-10-17"
+            Statement:
+              # Single named function ARN only, no wildcard — same pattern as
+              # ApiFunctionRole's dejaview-api-invoke-agent policy above.
+              - Sid: InvokeAgentFunctionOnly
+                Effect: Allow
+                Action: lambda:InvokeFunction
+                Resource: !GetAtt AgentFunction.Arn
 
   # ---------------------------------------------------------------------------------------
   # web/ — static React dashboard (PLAN.md §2.4: S3 + CloudFront, OAC-restricted bucket, no

@@ -4,18 +4,24 @@ Async-invoked by the ingest API with `{"run_id": "<uuid>"}` and by itself (self-
 to continue past a checkpoint (FR-7). Not exercised by the test suite — the loop's actual
 logic lives in `agent/loop.py` and is tested there against `FakeLLMClient`; this module is
 the thin AWS-facing wrapper, verified via `scripts/smoke_bedrock.py` and live `sam local`.
+
+`run_agent_loop` itself now guarantees a run is never left `running` after a step-level
+failure (its own internal try/except around every Bedrock/DB call). This handler's own
+`try/except` covers what's OUTSIDE that boundary: `get_connection()` failing before any
+lease was ever claimed (nothing to release — safe either way), and `invoke_continuation`
+itself raising (a self-invoke `lambda:Invoke` throttle) AFTER `run_agent_loop` already
+released the lease. It logs with `run_id` and re-raises rather than swallowing, so Lambda's
+own async-invoke failure path (H4: zero retries, DLQ, alarm) still fires for forensics.
 """
 
 from __future__ import annotations
 
-import json
 import time
 import uuid
 from typing import Any
 
-import boto3
-
 from agent.bedrock_client import BedrockLLMClient
+from agent.lambda_invoke import make_lambda_continuation_invoker
 from agent.loop import run_agent_loop
 from memory.connection import get_connection
 from memory.logging_config import get_logger
@@ -30,20 +36,6 @@ def _get_llm_client() -> BedrockLLMClient:
     if _llm_client is None:
         _llm_client = BedrockLLMClient()
     return _llm_client
-
-
-def _make_continuation_invoker(function_name: str) -> Any:
-    lambda_client = boto3.client("lambda")
-
-    def _invoke(run_id: uuid.UUID) -> None:
-        lambda_client.invoke(
-            FunctionName=function_name,
-            InvocationType="Event",  # async, at-least-once — the run lease guards replay
-            Payload=json.dumps({"run_id": str(run_id)}).encode("utf-8"),
-        )
-        logger.info("agent_self_invoke_continuation", run_id=str(run_id))
-
-    return _invoke
 
 
 def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
@@ -65,17 +57,22 @@ def lambda_handler(event: dict[str, Any], context: Any) -> dict[str, Any]:
     remaining_ms = getattr(context, "get_remaining_time_in_millis", lambda: None)()
     deadline = time.monotonic() + remaining_ms / 1000 if remaining_ms is not None else None
 
-    invoke_continuation = _make_continuation_invoker(function_name) if function_name else None
+    invoke_continuation = make_lambda_continuation_invoker(function_name) if function_name else None
 
-    conn = get_connection()
-    outcome = run_agent_loop(
-        conn,
-        run_id,
-        llm_client=_get_llm_client(),
-        holder=holder,
-        deadline=deadline,
-        invoke_continuation=invoke_continuation,
-    )
+    try:
+        conn = get_connection()
+        outcome = run_agent_loop(
+            conn,
+            run_id,
+            llm_client=_get_llm_client(),
+            holder=holder,
+            deadline=deadline,
+            invoke_continuation=invoke_continuation,
+        )
+    except Exception:
+        logger.exception("agent_handler_unhandled_error", run_id=str(run_id))
+        raise
+
     logger.info("agent_handler_done", run_id=str(run_id), status=outcome.status)
     return {
         "run_id": str(run_id),

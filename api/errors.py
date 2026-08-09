@@ -44,10 +44,21 @@ class NotFoundError(ApiError):
 
 
 class ConflictError(ApiError):
-    """409 — the request is well-formed but not valid given current state (e.g. an invalid
-    incident state transition)."""
+    """409 — the request is well-formed but not valid given current state (e.g. no
+    remediation has been proposed yet for `apply-fix` to accept).
+
+    `current_state`, when given, is surfaced by `api/router.py`'s `ApiError` handler as an
+    additional `current_state` field alongside `error` in the response body — the same
+    shape `InvalidTransitionError`'s dedicated 409 handler already produces, so a caller
+    doesn't need to special-case which kind of 409 it received to read the incident's
+    current state out of it.
+    """
 
     status_code = 409
+
+    def __init__(self, message: str, *, current_state: str | None = None) -> None:
+        super().__init__(message)
+        self.current_state = current_state
 
 
 __all__ = [

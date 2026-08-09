@@ -13,12 +13,27 @@ marked `failed`, not silently re-invoked forever. Running out of the invocation'
 budget (`deadline`) is the FR-7 "survives the 15-minute Lambda cap" path — the lease is
 released and `invoke_continuation` is called so a fresh container picks up exactly where
 this one stopped. **A non-lease exception during a step** (C1) — a genuine infrastructure
-failure (Bedrock/DB error), or a malformed model response that slipped past `agent/tools.py`'s
-own input validation — is caught, checkpointed as a `failed` terminal step with the lease
-released, and returned as `LoopOutcome(status="failed", ...)`. The run is NEVER left in
-`running` after an unhandled failure: Lambda's async-retry would otherwise replay the
-identical deterministic crash against a wedged, still-`running` row (3x Bedrock spend for
-nothing — see `infra/template.yaml`'s `EventInvokeConfig` for the complementary DLQ fix).
+failure (Bedrock/DB error, INCLUDING `llm_client.converse()` itself: a `ThrottlingException`,
+a connect/read timeout, `agent/bedrock_client.py`'s own `BedrockResponseError` — a solution-
+verifier live-reproduced this exact call being unguarded before this fix), or a malformed
+model response that slipped past `agent/tools.py`'s own input validation — is caught,
+checkpointed as a `failed` terminal step with the lease released, and returned as
+`LoopOutcome(status="failed", ...)`. Every Bedrock/DB call this function makes — the pre-loop
+setup (rebuilding checkpointed messages, the system prompt), each `converse()` call, tool
+execution, and every `persist_step` commit — is inside a try/except that routes through
+`agent/loop_recovery.py::abandon_run_on_error`. The one narrow exception is `agent_runs`
+referencing an incident that no longer resolves (should be unreachable via this app's own
+code paths — incidents are never deleted — and there is no valid incident to checkpoint an
+`incident_events` row against, so it marks `agent_runs.status='failed'` directly instead of
+going through `persist_step`). A run is NEVER left in `running` by anything a Python
+exception inside this function can raise. The one thing this function's own guard CANNOT
+catch is the Lambda container itself dying with no exception ever raised (OOM-killed, a hard
+kill past `Timeout: 900`, a deploy interrupting an in-flight invocation) — `agent/sweeper.py`
+is the backstop for that: a scheduled sweep for `status='running' AND locked_until < now()`
+that hands each orphan to the ordinary resume path. `agent/handler.py`'s own thin try/except,
+and Lambda's own async-invoke retry (`infra/template.yaml`'s `EventInvokeConfig`,
+`MaximumRetryAttempts: 1`), cover what's OUTSIDE this function's own boundary — e.g.
+`invoke_continuation` itself raising after the lease was already released.
 """
 
 from __future__ import annotations
@@ -150,23 +165,58 @@ def run_agent_loop(
 
     incident = incident_store.get_incident(conn, run.incident_id)
     if incident is None:
+        # A run whose `agent_runs.incident_id` FK target no longer resolves should be
+        # unreachable in practice (incidents are never deleted), but this is a data-integrity
+        # boundary, not a Bedrock/tool failure — there is no valid incident to checkpoint an
+        # `incident_events` row against (the FK would reject it), so this cannot go through
+        # the normal `persist_step`-based failure path. It must still never leave the run
+        # `running`: best-effort mark it `failed` directly on `agent_runs` (no incident FK
+        # involved) and release the lease before returning, exactly like every other
+        # unrecoverable-step outcome below — never raise past this function (that would
+        # leave `status='running'` with a released lease, ready to repeat the identical
+        # crash on the very next invocation).
+        logger.error(
+            "agent_loop_missing_incident", run_id=str(run_id), incident_id=str(run.incident_id)
+        )
+        failed_run = run
+        try:
+            failed_run = run_store.advance_step(
+                conn, run_id, step_index=run.step_index, status="failed"
+            )
+        except Exception:
+            logger.exception("agent_loop_missing_incident_mark_failed_failed", run_id=str(run_id))
         run_store.release_lease(conn, run_id, holder)
-        raise ValueError(f"agent run {run_id} references missing incident {run.incident_id}")
-
-    # FR-2: "On ingestion, an agent process transitions the incident to diagnosing." This is
-    # a one-time bootstrap transition on the run's first-ever step, done directly (not via
-    # a model tool call, so it happens deterministically) — safe to repeat across resumed
-    # invocations since a same-state transition is an idempotent no-op (PLAN.md §3.3).
-    if incident.state == "open":
-        incident, _changed = incident_store.update_incident_state(conn, incident.id, "diagnosing")
-
-    steps = run_step_store.get_run_steps(conn, run_id)
-    messages = rebuild_messages(steps, incident)
-    system_prompt = build_system_prompt(
-        incident, similarity_threshold=similarity_threshold, max_steps=max_steps
-    )
+        return LoopOutcome(status="failed", run=failed_run, final_incident_state=None)
 
     step_index = run.step_index
+    try:
+        # FR-2: "On ingestion, an agent process transitions the incident to diagnosing."
+        # This is a one-time bootstrap transition on the run's first-ever step, done
+        # directly (not via a model tool call, so it happens deterministically) — safe to
+        # repeat across resumed invocations since a same-state transition is an idempotent
+        # no-op (PLAN.md §3.3).
+        if incident.state == "open":
+            incident, _changed = incident_store.update_incident_state(
+                conn, incident.id, "diagnosing"
+            )
+
+        steps = run_step_store.get_run_steps(conn, run_id)
+        messages = rebuild_messages(steps, incident)
+        system_prompt = build_system_prompt(
+            incident, similarity_threshold=similarity_threshold, max_steps=max_steps
+        )
+    except Exception as exc:  # C1a — genuine infra failure before the loop's first Converse
+        return abandon_run_on_error(
+            conn,
+            run_id=run_id,
+            incident_id=incident.id,
+            step_index=step_index,
+            holder=holder,
+            model_input={},
+            model_output={},
+            exc=exc,
+        )
+
     while step_index < max_steps:
         if deadline is not None and time.monotonic() >= deadline - config.SAFETY_MARGIN_SECONDS:
             logger.info(
@@ -177,14 +227,34 @@ def run_agent_loop(
                 invoke_continuation(run_id)
             return LoopOutcome(status="continued", run=run)
 
-        resp = llm_client.converse(
-            messages=messages,
-            tools=offered_tools,
-            system=system_prompt,
-            max_tokens=max_tokens,
-            temperature=temperature,
-        )
         model_input = {"messages": messages}
+        try:
+            resp = llm_client.converse(
+                messages=messages,
+                tools=offered_tools,
+                system=system_prompt,
+                max_tokens=max_tokens,
+                temperature=temperature,
+            )
+        except Exception as exc:  # C1a — the single most likely failure surface in
+            # production: a Bedrock `ThrottlingException`, a connect/read timeout, or M8's
+            # own `BedrockResponseError` all raise exactly here. Previously UNGUARDED — this
+            # is the CRITICAL defect a live repro caught: the exception escaped
+            # `run_agent_loop` entirely, leaving the run `status='running'` with its lease
+            # already renewed, wedged with no recovery path (no sweeper existed for
+            # `status='running' AND locked_until < now()`; see `agent/sweeper.py`, added
+            # alongside this fix, for the one orphaning mode this try/except still can't
+            # catch — the whole container dying with no Python exception at all).
+            return abandon_run_on_error(
+                conn,
+                run_id=run_id,
+                incident_id=incident.id,
+                step_index=step_index,
+                holder=holder,
+                model_input=model_input,
+                model_output={},
+                exc=exc,
+            )
         model_output = {"content": resp.content, "stop_reason": resp.stop_reason}
 
         # H2 (SECURITY.md §8 robustness review): renew the lease AFTER Converse

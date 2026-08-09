@@ -200,6 +200,30 @@ def test_apply_fix_without_a_proposed_remediation_returns_409(
     assert response["statusCode"] == 409
 
 
+def test_apply_fix_without_a_proposed_remediation_409_carries_current_state(
+    db_conn: psycopg.Connection,
+) -> None:
+    """SECURITY.md §8 H5 claims "409s across the API now carry an explicit message plus a
+    structured current_state field" — VERIFIED to be false for this specific path before
+    the fix (the `ConflictError` raised here never set `current_state`, unlike
+    `InvalidTransitionError`'s dedicated handler). Now genuinely true for both.
+    """
+    incident = _open_incident(db_conn)
+    incident_store.update_incident_state(db_conn, incident.id, "diagnosing")
+
+    response = route(
+        _post(f"/incidents/{incident.id}/apply-fix", None),
+        conn=db_conn,
+        agent_invoker=None,
+        llm_client=None,
+    )
+
+    assert response["statusCode"] == 409
+    body = json.loads(response["body"])
+    assert body["error"] == "no proposed remediation to apply yet"
+    assert body["current_state"] == "diagnosing"
+
+
 def test_apply_fix_with_a_remediation_transitions_to_mitigated(
     db_conn: psycopg.Connection,
 ) -> None:
@@ -310,6 +334,33 @@ def test_abandon_an_already_terminal_incident_returns_409(db_conn: psycopg.Conne
     )
 
     assert response["statusCode"] == 409
+
+
+def test_abandon_an_already_stale_incident_is_an_idempotent_200_not_a_409(
+    db_conn: psycopg.Connection,
+) -> None:
+    """VERIFIED live (contradicted the previous docstring's "can never itself 409 except
+    when the incident is already terminal (already resolved/failed/stale)"): `stale` is a
+    self-transition target here, and `memory/state_transitions.py::is_noop_transition`
+    treats a self-transition as an idempotent no-op even from a terminal state — so
+    abandoning an already-`stale` incident is a 200, not a 409. Only `resolved`/`failed`
+    (the other two terminal states) actually 409 — see
+    `test_abandon_an_already_terminal_incident_returns_409` above.
+    """
+    incident = _open_incident(db_conn)
+    incident_store.update_incident_state(db_conn, incident.id, "diagnosing")
+    incident_store.update_incident_state(db_conn, incident.id, "stale")
+
+    response = route(
+        _post(f"/incidents/{incident.id}/abandon", None),
+        conn=db_conn,
+        agent_invoker=None,
+        llm_client=None,
+    )
+
+    assert response["statusCode"] == 200
+    body = json.loads(response["body"])
+    assert body["incident"]["state"] == "stale"
 
 
 def test_abandon_with_no_body_still_succeeds(db_conn: psycopg.Connection) -> None:

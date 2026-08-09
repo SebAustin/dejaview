@@ -20,7 +20,7 @@ from api.actions import (
     handle_resolve_incident,
 )
 from api.agent_invoker import AgentInvoker
-from api.errors import ApiError, NotFoundError
+from api.errors import ApiError, ConflictError, NotFoundError
 from api.incidents import handle_get_incident, handle_list_incidents
 from api.ingest import handle_create_incident
 from memory.incident_store import IncidentNotFoundError
@@ -104,7 +104,14 @@ def route(
             path=path,
             method=method,
         )
-        return build_response(exc.status_code, {"error": exc.message})
+        body: dict[str, Any] = {"error": exc.message}
+        if isinstance(exc, ConflictError) and exc.current_state is not None:
+            # Matches the InvalidTransitionError 409 handler's shape below — SECURITY.md
+            # §8 H5's "409s carry a structured current_state field" now holds for every
+            # ConflictError raise site that has a current state to report, not just the
+            # state-transition one (api/actions.py::handle_apply_fix, at least, does).
+            body["current_state"] = exc.current_state
+        return build_response(exc.status_code, body)
     except InvalidTransitionError as exc:
         # H5 (SECURITY.md §8 robustness review): build an explicit, friendly
         # message from the exception's OWN `current`/`target` attributes rather than

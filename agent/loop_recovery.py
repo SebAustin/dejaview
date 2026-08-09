@@ -1,9 +1,16 @@
 """Failure-recovery helpers for `agent/loop.py` (C1/H2/C1c, docs/COCKROACHDB_REVIEW.md
 robustness review) — split out so `run_agent_loop` itself stays readable.
 
-These functions all share one job: make sure `run_agent_loop` NEVER lets an exception (other
-than the ones it explicitly re-raises to its own caller, of which there are none left) leave
-a run stuck in `status='running'`, and never lets a lost lease become a dead end.
+These functions all share one job: make sure `run_agent_loop` NEVER lets an exception raised
+from a Bedrock/DB call (INCLUDING `llm_client.converse()` itself, per the CRITICAL defect
+fixed alongside this docstring — every call site in `agent/loop.py` now routes through
+`abandon_run_on_error` below) leave a run stuck in `status='running'`, and never lets a lost
+lease become a dead end. The one exception `run_agent_loop` still deliberately raises past
+its own caller is `tool_names` validation (`ValueError`, BEFORE any lease is claimed — see
+that function's own `Raises:` section) — nothing is left holding a lease or checkpointed
+mid-write when that happens, so it needs none of this module's recovery machinery. What this
+module's functions CANNOT cover: the Lambda container dying with no Python exception ever
+raised at all (see `agent/sweeper.py` for that backstop).
 """
 
 from __future__ import annotations
@@ -44,8 +51,14 @@ def lease_lost_outcome(
     no other container ever actually took the lease (the common case a slow Bedrock call
     causes): the continuation's own `claim_lease` either reclaims the now-expired lease and
     makes forward progress, or (a genuine competing holder) returns `None` and exits
-    immediately. Previously this path returned without any hand-off at all, orphaning the
-    run forever — there is no sweeper for `status='running' AND locked_until < now()`.
+    immediately. Previously this path returned without any hand-off at all; if
+    `invoke_continuation` were also never called again by anything else, the run would have
+    been orphaned — `agent/sweeper.py`'s scheduled sweep is now the backstop for exactly that
+    "nothing else ever re-invokes this `run_id`" case (e.g. `invoke_continuation` is `None`,
+    as it is for every test and for `api/agent_invoker.py::ThreadAgentInvoker`'s local-dev
+    path), but the direct hand-off here is still what makes the common case (a genuinely idle
+    lease, no real contention) resume immediately rather than waiting for the sweeper's next
+    scheduled pass.
     """
     logger.warning("agent_loop_lease_lost", run_id=str(run_id), step_index=step_index)
     if invoke_continuation is not None:
