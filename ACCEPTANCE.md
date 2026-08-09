@@ -16,7 +16,8 @@ by the orchestrator (not just taken on a subagent's word) as of this writing.
 | Deployment | **Prepared, not executed** — gated on user go-ahead + pending cloud access |
 | Docs | Complete (README, ARCHITECTURE, ADRs, DEVPOST, VIDEO_SCRIPT, runbook, API reference, SECURITY) |
 
-42 commits on `main`. No remote configured yet (local-only repo).
+26 commits on `main`, plus 18 on the `enhance/review-pass` branch (44 total at HEAD). No remote
+configured yet (local-only repo).
 
 ## Success criteria (REQUIREMENTS.md)
 
@@ -24,7 +25,7 @@ by the orchestrator (not just taken on a subagent's word) as of this writing.
 |---|---|---|---|
 | SC-1 | Resolve A → fire similar B → agent cites A ≥ threshold | ✅ **PASS** | `tests/e2e/test_demo_scenario.py`, real stack. Live-reproduced twice by the orchestrator via `make demo-local` against a real local cluster: 96.83%/97% similarity, distinct runs, both against real recall (not hardcoded). |
 | SC-2 | Vector index used, not full scan | ✅ **PASS** | `tests/integration/test_vector_index.py` asserts `vector search` plan node. Independently re-verified live by both the orchestrator and the CockroachDB Agent Skills review. |
-| SC-3 | ≥2 CockroachDB tools evidenced | ✅ **PASS** | Distributed Vector Indexing (production path) + Agent Skills Repo (`docs/COCKROACHDB_REVIEW.md`, substantive, live-verified). `ccloud` CLI and Managed MCP Server not used — honestly reported in README/DEVPOST, not padded. |
+| SC-3 | **All 4** targeted CockroachDB tools evidenced | ❌ **NOT MET (2 of 4)** | Met: Distributed Vector Indexing (production path, `EXPLAIN`-verified) and the Agent Skills Repo (`docs/COCKROACHDB_REVIEW.md`, substantive, live-verified). Not met: `ccloud` CLI (user login never completed) and the Managed MCP Server (never configured). Honestly reported the same way in README/DEVPOST — not padded. **Note:** the hackathon's own eligibility floor is ≥2 tools, which this clears; SC-3 as written in REQUIREMENTS.md set a stricter internal bar of 4, and that bar is not met. |
 | SC-4 | Deployed URL live | ❌ **NOT MET** | Deployment prepared (`infra/template.yaml` validated, `sam build` succeeds) but not executed — gated on user go-ahead and pending CockroachDB Cloud + Bedrock Anthropic access. See "Deferred" below. |
 | SC-5 | Lint + tests + coverage gate | ✅ **PASS** | `make ci`: 292 tests, 89.17% coverage (gate 80%), ruff clean, pip-audit clean. Re-run independently by the orchestrator, not just reported. |
 | SC-6 | Resumability demonstrated | ✅ **PASS** | `tests/integration/test_resumability.py` (mid-run crash, zero duplicate side-effects) + `test_persist_step.py`'s new lease-fencing test (stale holder rejected after reclaim). Both re-verified passing after the fencing fix. |
@@ -32,7 +33,9 @@ by the orchestrator (not just taken on a subagent's word) as of this writing.
 | SC-8 | License at repo root | ✅ **PASS** | `LICENSE`, MIT, visible at root. |
 | SC-9 | README documents tool/service usage | ✅ **PASS** | README.md's checklist tables, corrected to reflect 2-of-4 CockroachDB tools and the current (fixed) security-finding statuses. |
 
-**7 of 9 fully met, 1 not yet met (deployment, user-gated), 1 unverifiable without a remote.**
+**6 of 9 fully met. Not met: SC-3 (2 of 4 CockroachDB tools — clears the hackathon's ≥2
+eligibility floor but misses this project's stricter internal bar) and SC-4 (deployment,
+user-gated). SC-7 is unverifiable without a git remote.**
 
 ## What's built and verified (local-first, cloud-deployable)
 
