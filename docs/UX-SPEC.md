@@ -103,20 +103,41 @@ the app shows the **degraded banner** (§7.3), not a login form.
 stateDiagram-v2
     [*] --> open
     open --> diagnosing: agent triage starts (FR-2)
-    diagnosing --> mitigated: human applies proposed fix
-    diagnosing --> resolved: human resolves directly
+    diagnosing --> awaiting_human: agent hands off its diagnosis for a human decision
+    diagnosing --> mitigated: human applies proposed fix before hand-off completes
+    awaiting_human --> mitigated: human applies proposed fix
+    awaiting_human --> resolved: human resolves directly (FR-12 -> FR-6)
     mitigated --> resolved: human resolves with notes (FR-12 -> FR-6)
     open --> failed: agent/system error
     diagnosing --> failed: agent/system error
-    mitigated --> stale: no activity / timeout
+    awaiting_human --> failed: agent/system error
+    mitigated --> failed: agent/system error
+    open --> stale: abandoned (H5)
+    diagnosing --> stale: abandoned (H5)
+    awaiting_human --> stale: abandoned (H5) / no activity
+    mitigated --> stale: abandoned (H5) / no activity
     resolved --> [*]
     failed --> [*]
     stale --> [*]
 ```
 
-This diagram is the direct source for `StateBadge` variants and the detail-header stepper.
-Invalid transitions (per FR-4) are never offered as UI affordances — e.g. there is no button
-that could attempt `open → resolved` directly.
+Exact 1:1 mirror of `memory/state_transitions.py::ALLOWED_TRANSITIONS` — the backend's ground
+truth — and of `web/src/lib/utils/state.ts::canTransitionTo` (built on `isValidTransition`, but
+excluding the self-transition no-op — a one-shot button must never re-offer its own action
+just because replaying the current state happens to be a legal backend no-op), which every
+state-dependent affordance derives its enablement from. **`awaiting_human` is not a rare
+edge case: every real
+agent run finalizes there** (`make demo-local` / `make baseline`, per `ACCEPTANCE.md`), so it is
+the state the dashboard's primary CTAs (Apply Suggested Fix, Resolve with Notes) must actually
+work from, not just `diagnosing`/`mitigated`.
+
+This diagram is the direct source for `StateBadge` variants and the detail-header stepper (the
+stepper visually folds `awaiting_human` into the `diagnosing` node — see `StateStepper.tsx` —
+since it's still "the agent's diagnosis phase" from the happy-path spine's point of view, even
+though it's a distinct value in `incidents.state`). Invalid transitions (per FR-4) are never
+offered as UI affordances — e.g. there is no button that could attempt `open → resolved`
+directly, and — before the fix that motivated this correction — none should attempt
+`diagnosing → resolved` directly either, since the backend has no such transition.
 
 ### 1.3 Primary flow (the demo script this dashboard must support)
 
@@ -130,10 +151,12 @@ that could attempt `open → resolved` directly.
    choreographed per §3, surfacing incident A with a high similarity score and its
    resolution.
 7. Diagnosis card shows the agent's proposed remediation, explicitly grounded in the recalled
-   memory ("Based on 1 recalled incident ↗").
-8. Presenter clicks **Apply Suggested Fix** → state → `mitigated`; then **Resolve with
-   Notes** → modal → submit → state → `resolved`, with copy confirming this resolution is now
-   a memory.
+   memory ("Based on 1 recalled incident ↗"). The agent then hands off: state → `awaiting_human`
+   (every real run finalizes here — this is not a stall, it's the agent correctly waiting for a
+   human decision), header stepper still reads the `diagnosing` node (§1.2).
+8. Presenter clicks **Apply Suggested Fix** (enabled in `awaiting_human` once the remediation is
+   present) → state → `mitigated`; then **Resolve with Notes** (enabled in `mitigated`) → modal
+   → submit → state → `resolved`, with copy confirming this resolution is now a memory.
 
 ### 1.4 Secondary flows
 
@@ -146,8 +169,11 @@ that could attempt `open → resolved` directly.
     default cold start.
 - **Degraded**: API unreachable mid-demo — board freezes on last-known data, banner explains
   and retries (§7.3). This must never look like an empty/broken app.
-- **Manual resolution** without agent involvement (FR-12 edge case): same Resolve modal,
-  reachable from `open` or `diagnosing` directly.
+- **Manual resolution** with a human-written fix rather than the agent's suggested one (FR-12
+  edge case): same Resolve modal, reachable once the incident is `awaiting_human` or
+  `mitigated` — per FR-4/§1.2 there is no direct `open`/`diagnosing → resolved` transition, so
+  this still requires the agent to have reached its hand-off state first, even though the
+  human ignores its specific remediation text.
 
 ---
 
@@ -619,7 +645,7 @@ interactive states — purely a status indicator.
 
 ### 6.3 StateBadge
 
-**Props:** `state(open|diagnosing|mitigated|resolved|failed|stale), size?(sm|md)`
+**Props:** `state(open|diagnosing|awaiting_human|mitigated|resolved|failed|stale), size?(sm|md)`
 
 Pill, `radius-full`, background = state color at 16% opacity, text = state color at full
 opacity (never state color as background fill with white text — keeps contrast
@@ -717,16 +743,24 @@ state machine stays visible:
 
 | Button | Style | Enabled when | On click |
 |---|---|---|---|
-| Acknowledge | outline/ghost, neutral | `open`, `diagnosing` | Appends a `human-action` timeline event; no state change |
-| Apply Suggested Fix | solid, `--color-accent-cyan-500` fill, dark text for contrast | `diagnosing` with a diagnosis present | Confirms human applied the proposal → state → `mitigated`; appends event |
-| Resolve with Notes | solid, `--color-success` fill | `diagnosing`, `mitigated` | Opens Resolve modal |
+| Acknowledge | outline/ghost, neutral | `open`, `diagnosing` (audit-trail only — the backend never state-gates this action, so this is a deliberate pre-handoff product scope choice, not a state-machine limit) | Appends a `human-action` timeline event; no state change |
+| Apply Suggested Fix | solid, `--color-accent-cyan-500` fill, dark text for contrast | `diagnosing` or `awaiting_human`, with a diagnosis **and its remediation** present | Confirms human applied the proposal → state → `mitigated`; appends event |
+| Resolve with Notes | solid, `--color-success` fill | `awaiting_human`, `mitigated` — **not** `diagnosing` directly; the backend requires the agent's `awaiting_human` hand-off first | Opens Resolve modal |
+
+Ground truth for the "Enabled when" column is `memory/state_transitions.py::ALLOWED_TRANSITIONS`
+(mirrored 1:1 in `web/src/lib/utils/state.ts::canTransitionTo`) — every agent run finalizes
+at `awaiting_human` (`make demo-local`/`make baseline`, see `ACCEPTANCE.md`), so Apply Suggested
+Fix and Resolve with Notes MUST both be enabled there, or the dashboard's two primary CTAs are
+dead on the exact screen the demo video ends on.
 
 All buttons: `min-height: var(--target-min)`, `radius-md`, `--font-display` `600`.
 Hover: brightness +8%, `translateY(-1px)`. Active: `translateY(0)`, brightness -4%.
 Focus-visible: standard cyan outline (§5.3), always visible even on the colored fills.
 Disabled: `opacity: 0.4`, `cursor: not-allowed`, no hover/active transforms, but **still
-present and still labeled** — a `title`/tooltip on disabled buttons explains why (e.g.
-"Available once the agent has produced a diagnosis").
+present and still labeled** — a `title`/tooltip on disabled buttons explains the real reason
+(e.g. "Available once the agent has produced a diagnosis with a suggested remediation." when no
+remediation exists yet, vs. "This incident's current state doesn't allow applying a fix." when
+one already exists but the current state can't reach `mitigated`).
 
 ### 6.10 Resolve modal
 
@@ -812,8 +846,10 @@ incidents").
 | Acknowledge button | `Acknowledge` |
 | Apply fix button | `Apply Suggested Fix` |
 | Resolve button | `Resolve with Notes →` |
-| Disabled-button tooltip (fix) | `Available once the agent has produced a diagnosis.` |
-| Disabled-button tooltip (resolve) | `Available once a fix has been applied, or resolve directly with notes.` |
+| Disabled-button tooltip (fix, no remediation yet) | `Available once the agent has produced a diagnosis with a suggested remediation.` |
+| Disabled-button tooltip (fix, wrong state) | `This incident's current state doesn't allow applying a fix.` |
+| Disabled-button tooltip (resolve) | `Available once the agent's diagnosis is awaiting review, or a fix has been applied.` |
+| Disabled-button tooltip (abandon) | `This incident already reached a terminal state.` |
 | Resolve modal confirmation line | `This resolution will be saved as a new memory — future similar incidents will be able to recall it.` |
 | Resolve modal submit | `Resolve & Save Memory` |
 | Resolve modal notes placeholder | `What fixed it? Be specific — this becomes searchable memory for the next incident like this one.` |

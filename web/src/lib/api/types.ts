@@ -185,16 +185,15 @@ export interface DejaViewApiClient {
   /** Matches `api/schemas.py::AcknowledgeRequest` — `note` is optional, doesn't transition
    * state (it's a human audit-trail entry only). */
   acknowledgeIncident: (id: string, note?: string) => Promise<IncidentDetailResponse>;
-  /** No backend route existed for this at the time of writing (only `resolve` and
-   * `acknowledge` are defined in `api/schemas.py`) — speculative `/apply-fix` endpoint name,
-   * flagged for reconciliation once the backend implements the `diagnosing -> mitigated`
-   * mutation the ActionBar's "Apply Suggested Fix" button needs (UX-SPEC §6.9). */
+  /** Matches `api/actions.py::handle_apply_fix` — `POST /incidents/{id}/apply-fix` transitions
+   * `diagnosing`/`awaiting_human` -> `mitigated` and 409s if no remediation has been proposed
+   * yet (UX-SPEC §6.9). */
   applySuggestedFix: (id: string) => Promise<IncidentDetailResponse>;
   resolveIncident: (
     id: string,
     payload: ResolveIncidentPayload,
   ) => Promise<ResolveIncidentResponse>;
-  /** Matches `api/actions.py::handle_abandon_incident` (H5, docs/COCKROACHDB_REVIEW.md
+  /** Matches `api/actions.py::handle_abandon_incident` (H5, SECURITY.md §8
    * robustness review) — a human's escape hatch for an incident stuck in a non-terminal
    * state (a wedged agent run, an abandoned triage). Force-transitions to `stale`. Rejects
    * with a 409 `ApiError` (via {@link ApiError.status}) if the incident is already terminal

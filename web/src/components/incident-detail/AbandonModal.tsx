@@ -17,7 +17,7 @@ export interface AbandonModalProps {
  * trigger (handled by the caller unmounting this and restoring focus), first focusable element
  * (the textarea) receives focus on open. Mirrors {@link ResolveModal}'s interaction pattern —
  * this is the escape-hatch counterpart, not a happy-path action, so the confirm button is
- * danger-styled rather than success-styled (H5, docs/COCKROACHDB_REVIEW.md robustness review). */
+ * danger-styled rather than success-styled (H5, SECURITY.md §8 robustness review). */
 export function AbandonModal({ onClose, onConfirm }: AbandonModalProps) {
   const [reason, setReason] = useState("");
   const [submitError, setSubmitError] = useState<string | null>(null);

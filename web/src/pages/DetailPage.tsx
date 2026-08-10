@@ -113,7 +113,7 @@ export function DetailPage() {
 
       <ActionBar
         state={incident.state}
-        hasDiagnosis={diagnosis !== null}
+        hasRemediation={diagnosis !== null && diagnosis.remediation_text !== null}
         isSubmitting={isSubmittingAction}
         onAcknowledge={() => void runAction(() => api.acknowledgeIncident(id))}
         onApplyFix={() => void runAction(() => api.applySuggestedFix(id))}
