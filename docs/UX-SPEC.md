@@ -191,6 +191,13 @@ functional, accessible support — not a bespoke experience — per the breakpoi
 | `--bp-md` | 768px | Tablet — timeline/memories stack, sticky action bar remains |
 | `--bp-lg` | 1024px | Board gains fixed-width status column; detail still stacked |
 | `--bp-xl` | 1440px | **Primary demo target.** Detail becomes 2-pane (main + sticky rail) |
+
+**Verified support floor is 375px, not narrower.** Measured in Chromium on the incident detail
+page: at 375px `scrollWidth === clientWidth` with zero overflowing nodes. **Below** the declared
+floor — e.g. a 320px viewport — roughly 54px of horizontal overflow remains, contributed by the
+header connection pill, the state stepper, and the timeline timestamps (not the action bar,
+whose small-screen reflow is fixed). That is out of declared scope and deliberately not fixed;
+it is recorded here so nobody assumes 320px is clean.
 | `--bp-2xl` | 1920px | Content max-width caps at 1600px, centered, generous margins |
 
 Container: `max-width: 1600px; margin-inline: auto; padding-inline: var(--space-8)` at
