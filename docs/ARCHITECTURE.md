@@ -237,7 +237,7 @@ flowchart TD
   I -- yes --> J[release lease, finalize]
   I -- no --> A
   F --> K[(agent_run_steps: failed)]
-  K --> L["Lambda EventInvokeConfig:\nMaximumRetryAttempts 0 -> SQS DLQ"]
+  K --> L["Lambda EventInvokeConfig:\nMaximumRetryAttempts 1 -> SQS DLQ"]
   L --> M[CloudWatch alarm -> SNS]
 ```
 
