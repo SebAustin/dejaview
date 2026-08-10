@@ -23,6 +23,38 @@
   gap: var(--space-3);
 }
 
+/* Below `--bp-md` (768px, docs/UX-SPEC.md §2) four buttons don't fit on one row — Defect 5
+   (solution-verifier): at 320/375px the unwrapped row measured ~502px against a much narrower
+   viewport, overflowing the page horizontally on what is the primary control surface. Rather
+   than shrinking text into illegibility, the bar becomes two full-width rows: Acknowledge +
+   Apply Fix (the diagnostic actions) on top, Abandon + Resolve (the terminal actions) on the
+   bottom. Resolve — the primary happy-path CTA (§6.9) — takes the larger share of its row;
+   Abandon stays compact/quiet beside it, so the "Resolve primary, Abandon subordinate"
+   hierarchy survives the reflow instead of the two reading as equally weighted. */
+@media (max-width: 767px) {
+  .action-bar {
+    flex-wrap: wrap;
+    padding: var(--space-4);
+  }
+
+  .action-bar__left,
+  .action-bar__right {
+    flex: 1 1 100%;
+  }
+
+  .action-bar__left .action-button {
+    flex: 1 1 0;
+  }
+
+  .action-bar__right .action-button--success {
+    flex: 1 1 0;
+  }
+
+  .action-bar__right .action-button--ghost-danger {
+    flex: 0 0 auto;
+  }
+}
+
 .action-button {
   min-height: var(--target-min);
   padding-inline: var(--space-5);
@@ -37,17 +69,22 @@
     transform var(--duration-fast) var(--ease-out-expo);
 }
 
-.action-button:hover:not(:disabled) {
+.action-button:hover:not(:disabled):not([aria-disabled="true"]) {
   filter: brightness(1.08);
   transform: translateY(-1px);
 }
 
-.action-button:active:not(:disabled) {
+.action-button:active:not(:disabled):not([aria-disabled="true"]) {
   filter: brightness(0.96);
   transform: translateY(0);
 }
 
-.action-button:disabled {
+/* Two disabled mechanisms coexist here: the modal Cancel/Submit buttons use the native
+   `disabled` attribute (no keyboard-reachability concern — the modal itself is transient),
+   while the sticky ActionBar buttons use `aria-disabled` so they stay in the tab order and
+   their `title`/`aria-describedby` reason stays reachable (see ActionBar.tsx's docstring). */
+.action-button:disabled,
+.action-button[aria-disabled="true"] {
   opacity: 0.4;
   cursor: not-allowed;
   transform: none;
@@ -85,14 +122,14 @@
   font-weight: 500;
 }
 
-.action-button--ghost-danger:hover:not(:disabled) {
+.action-button--ghost-danger:hover:not(:disabled):not([aria-disabled="true"]) {
   filter: none;
   transform: none;
   color: var(--color-danger);
   border-color: var(--color-border-interactive);
 }
 
-.action-button--ghost-danger:active:not(:disabled) {
+.action-button--ghost-danger:active:not(:disabled):not([aria-disabled="true"]) {
   filter: none;
   color: var(--color-danger);
 }

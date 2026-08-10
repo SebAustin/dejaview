@@ -22,6 +22,18 @@ export interface ActionBarProps {
   abandonButtonRef?: Ref<HTMLButtonElement>;
 }
 
+const SUBMITTING_REASON = "A previous action is still submitting.";
+
+/** The reason surfaced (via `title` + `aria-describedby`) when a button is disabled — the
+ * state-illegal reason takes priority, since "wait for the in-flight submit" is transient and
+ * less useful than "here's why this action doesn't apply right now". Returns `undefined` when
+ * the button is fully enabled, matching the "no reason to show" case. */
+function disabledReason(isLegal: boolean, isSubmitting: boolean, illegalReason: string): string | undefined {
+  if (!isLegal) return illegalReason;
+  if (isSubmitting) return SUBMITTING_REASON;
+  return undefined;
+}
+
 /** The `title` shown on a disabled "Apply Suggested Fix" button — states the real blocking
  * reason instead of always claiming "no diagnosis yet" (that claim is false, and visibly so,
  * once a diagnosis is already rendered above the button). */
@@ -32,8 +44,53 @@ function applyFixDisabledReason(hasRemediation: boolean): string {
   return "This incident's current state doesn't allow applying a fix.";
 }
 
+interface ActionButtonProps {
+  className: string;
+  label: string;
+  isDisabled: boolean;
+  reason: string | undefined;
+  reasonId: string;
+  onActivate: () => void;
+  buttonRef?: Ref<HTMLButtonElement>;
+}
+
+/** UX-SPEC §6.9: illegal-for-current-state buttons stay visible and disabled rather than
+ * hidden — but "disabled" here means `aria-disabled`, not the native `disabled` attribute.
+ * The native attribute removes an element from the tab order entirely, which would make a
+ * keyboard-only user silently skip past the button with no way to discover *why* it doesn't
+ * work — the exact opposite of "still present and still labeled" the spec asks for. Native
+ * `disabled` also blocks all input by construction, so the click handler explicitly no-ops
+ * while `isDisabled` is true instead of relying on the browser to swallow the event. The
+ * reason is exposed twice: as `title` (mouse hover) and via `aria-describedby` pointing at a
+ * visually-hidden span carrying the same text (reliably announced by screen readers on focus,
+ * which `title` alone is not). */
+function ActionButton({ className, label, isDisabled, reason, reasonId, onActivate, buttonRef }: ActionButtonProps) {
+  return (
+    <>
+      <button
+        type="button"
+        ref={buttonRef}
+        className={className}
+        aria-disabled={isDisabled}
+        aria-describedby={reason ? reasonId : undefined}
+        onClick={() => {
+          if (isDisabled) return;
+          onActivate();
+        }}
+        title={reason}
+      >
+        {label}
+      </button>
+      <span id={reasonId} className="visually-hidden">
+        {reason ?? ""}
+      </span>
+    </>
+  );
+}
+
 /** UX-SPEC §6.9: buttons are disabled, never hidden, for an illegal current state — the full
- * state machine stays visible. Disabled buttons still carry a `title` explaining why. */
+ * state machine stays visible. Disabled buttons still carry a `title` (and `aria-describedby`)
+ * explaining why, and stay reachable by keyboard (see {@link ActionButton}). */
 export function ActionBar({
   state,
   hasRemediation,
@@ -62,49 +119,50 @@ export function ActionBar({
   return (
     <div className="action-bar">
       <div className="action-bar__left">
-        <button
-          type="button"
+        <ActionButton
           className="action-button action-button--ghost"
-          disabled={!canAcknowledge || isSubmitting}
-          onClick={onAcknowledge}
-        >
-          Acknowledge
-        </button>
-        <button
-          type="button"
+          label="Acknowledge"
+          isDisabled={!canAcknowledge || isSubmitting}
+          reason={disabledReason(
+            canAcknowledge,
+            isSubmitting,
+            "Acknowledge is only available while the incident is open or being diagnosed.",
+          )}
+          reasonId="action-bar-acknowledge-reason"
+          onActivate={onAcknowledge}
+        />
+        <ActionButton
           className="action-button action-button--primary"
-          disabled={!canApplyFix || isSubmitting}
-          onClick={onApplyFix}
-          title={canApplyFix ? undefined : applyFixDisabledReason(hasRemediation)}
-        >
-          Apply Suggested Fix
-        </button>
+          label="Apply Suggested Fix"
+          isDisabled={!canApplyFix || isSubmitting}
+          reason={disabledReason(canApplyFix, isSubmitting, applyFixDisabledReason(hasRemediation))}
+          reasonId="action-bar-apply-fix-reason"
+          onActivate={onApplyFix}
+        />
       </div>
       <div className="action-bar__right">
-        <button
-          type="button"
-          ref={abandonButtonRef}
+        <ActionButton
           className="action-button action-button--ghost-danger"
-          disabled={!canAbandon || isSubmitting}
-          onClick={onOpenAbandonModal}
-          title={canAbandon ? undefined : "This incident already reached a terminal state."}
-        >
-          Abandon
-        </button>
-        <button
-          type="button"
-          ref={resolveButtonRef}
+          label="Abandon"
+          isDisabled={!canAbandon || isSubmitting}
+          reason={disabledReason(canAbandon, isSubmitting, "This incident already reached a terminal state.")}
+          reasonId="action-bar-abandon-reason"
+          onActivate={onOpenAbandonModal}
+          buttonRef={abandonButtonRef}
+        />
+        <ActionButton
           className="action-button action-button--success"
-          disabled={!canResolve || isSubmitting}
-          onClick={onOpenResolveModal}
-          title={
-            canResolve
-              ? undefined
-              : "Available once the agent's diagnosis is awaiting review, or a fix has been applied."
-          }
-        >
-          Resolve with Notes →
-        </button>
+          label="Resolve with Notes →"
+          isDisabled={!canResolve || isSubmitting}
+          reason={disabledReason(
+            canResolve,
+            isSubmitting,
+            "Available once the agent's diagnosis is awaiting review, or a fix has been applied.",
+          )}
+          reasonId="action-bar-resolve-reason"
+          onActivate={onOpenResolveModal}
+          buttonRef={resolveButtonRef}
+        />
       </div>
     </div>
   );

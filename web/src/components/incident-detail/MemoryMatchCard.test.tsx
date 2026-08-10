@@ -71,3 +71,33 @@ describe("MemoryMatchCard — resolution callout (live defect regression)", () =
     expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "97");
   });
 });
+
+// Residual UI oddity (solution-verifier): a procedural memory that ranks into the raw vector
+// top-k on its own merit renders its own fix text as the card's title, and legitimately gets
+// `resolution: null` back from the API (it can't cite itself as its own recorded fix). Showing
+// the generic "No recorded fix on file" callout underneath a title that already IS the fix is
+// self-contradictory — this card shape suppresses that callout instead.
+describe("MemoryMatchCard — procedural self-fix card (residual UI oddity)", () => {
+  test("does not render the empty-resolution callout for a procedural card with no resolution", () => {
+    renderCard(buildMatch({ kind: "procedural", resolution: null, content: FIX_TEXT }));
+
+    expect(screen.queryByText("No recorded fix on file")).not.toBeInTheDocument();
+    expect(screen.queryByText("✓ What fixed it last time")).not.toBeInTheDocument();
+  });
+
+  test("still renders the procedural card's own title/content and similarity", () => {
+    // No `metadata.title`, so the card falls back to `content` for its title — truncated to
+    // 80 chars by MemoryMatchCard itself, same as any other card without an explicit title.
+    const match = buildMatch({ kind: "procedural", resolution: null, content: FIX_TEXT, metadata: {} });
+    renderCard(match);
+
+    expect(screen.getByText(FIX_TEXT.slice(0, 80))).toBeInTheDocument();
+    expect(screen.getByRole("progressbar")).toHaveAttribute("aria-valuenow", "97");
+  });
+
+  test("an episodic card with no resolution still shows the honest empty state (not suppressed)", () => {
+    renderCard(buildMatch({ kind: "episodic", resolution: null }));
+
+    expect(screen.getByText("No recorded fix on file")).toBeInTheDocument();
+  });
+});

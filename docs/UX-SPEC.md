@@ -695,6 +695,13 @@ Every event: sequence number in `--text-xs` mono to the left of the node (surfac
 monotonic ordering directly in the UI — useful audit-trail credibility for judges), timestamp
 right-aligned, relative on first render + absolute in a native `title` tooltip.
 
+Because the sequence number carries real information rather than being decorative, it's
+`--color-text-tertiary` (5.3:1 on canvas — AA for small text) and present in the accessibility
+tree with an `aria-label` (`"Event {n}"`), not `--color-text-disabled` (2.73:1, reserved for
+genuinely decorative/disabled content per `tokens.css`) and not `aria-hidden`. The node glyph
+next to it stays `aria-hidden` — it's redundant with the event's own visible content and
+carries no information the sequence number or the content below doesn't already provide.
+
 ### 6.5 MemoryMatchCard *(hero component — see §3 for full choreography)*
 
 **Props:** `pastIncidentId, title, service, severity, resolvedAt, similarityScore(0–100), resolutionSummary, isTopMatch: bool, href`
@@ -707,7 +714,14 @@ Content structure (top to bottom): eyebrow (`"BEST MATCH"`, top card only) + `Co
 value top-right; service + severity; title (1 line, truncated); resolved-at relative+absolute;
 "✓ What fixed it last time" callout with resolution summary (2–3 lines, truncated with a
 "Read full resolution ↗" link to that past incident's detail page — real navigation, not a
-dead-end summary).
+dead-end summary). When there's no resolution, the same slot shows an explicit "No recorded
+fix on file" state rather than silently omitting the callout — **except** when the card itself
+*is* a procedural memory (`kind: "procedural"`) that ranked into the raw vector top-k on its
+own merit: its title is already the fix text (`api/incidents.py::_project_memory_matches`
+correctly returns `resolution: null` for it — it can't cite itself as its own recorded fix),
+so stacking "No recorded fix on file" underneath a title that already IS the fix would be
+self-contradictory. That specific combination renders neither callout; only occurs below the
+0.75 top-match threshold, so it never appears on the primary demo path.
 
 ### 6.6 ConfidenceMeter
 
@@ -757,13 +771,14 @@ pattern.
 
 ### 6.9 ActionBar / buttons
 
-Three actions, each disabled (not hidden) when illegal for the current state, so the full
+Four actions, each disabled (not hidden) when illegal for the current state, so the full
 state machine stays visible:
 
 | Button | Style | Enabled when | On click |
 |---|---|---|---|
 | Acknowledge | outline/ghost, neutral | `open`, `diagnosing` (audit-trail only — the backend never state-gates this action, so this is a deliberate pre-handoff product scope choice, not a state-machine limit) | Appends a `human-action` timeline event; no state change |
 | Apply Suggested Fix | solid, `--color-accent-cyan-500` fill, dark text for contrast | `diagnosing` or `awaiting_human`, with a diagnosis **and its remediation** present | Confirms human applied the proposal → state → `mitigated`; appends event |
+| Abandon | ghost, muted `--color-text-tertiary` at rest, danger hue on hover — deliberately quiet, visually subordinate to the other three (a last resort, not a happy path) | Any non-terminal state (`resolved`/`failed`/`stale` are the only illegal targets) — mirrors `memory/state_transitions.py::ALLOWED_TRANSITIONS` exactly | Opens Abandon modal (confirm → state → `stale`) |
 | Resolve with Notes | solid, `--color-success` fill | `awaiting_human`, `mitigated` — **not** `diagnosing` directly; the backend requires the agent's `awaiting_human` hand-off first | Opens Resolve modal |
 
 Ground truth for the "Enabled when" column is `memory/state_transitions.py::ALLOWED_TRANSITIONS`
@@ -775,11 +790,39 @@ dead on the exact screen the demo video ends on.
 All buttons: `min-height: var(--target-min)`, `radius-md`, `--font-display` `600`.
 Hover: brightness +8%, `translateY(-1px)`. Active: `translateY(0)`, brightness -4%.
 Focus-visible: standard cyan outline (§5.3), always visible even on the colored fills.
-Disabled: `opacity: 0.4`, `cursor: not-allowed`, no hover/active transforms, but **still
-present and still labeled** — a `title`/tooltip on disabled buttons explains the real reason
-(e.g. "Available once the agent has produced a diagnosis with a suggested remediation." when no
-remediation exists yet, vs. "This incident's current state doesn't allow applying a fix." when
-one already exists but the current state can't reach `mitigated`).
+
+**Disabled state — `aria-disabled`, not the native `disabled` attribute.** `opacity: 0.4`,
+`cursor: not-allowed`, no hover/active transforms, but **still present, still labeled, and
+still in the tab order**. An earlier build used the native HTML `disabled` attribute, which
+removes an element from the tab order entirely — a keyboard-only user tabbing through the bar
+would silently skip the button with no way to discover *why* it doesn't work, which
+contradicts "still present and still labeled" for that user. `aria-disabled="true"` keeps the
+button focusable while `onClick` no-ops (Enter/Space produce a click on a real `<button>`, so
+the no-op guard covers keyboard activation too, not just the mouse). The reason is surfaced
+twice: as `title` (mouse hover) and via `aria-describedby` pointing at a visually-hidden span
+carrying the same text (reliably announced by screen readers on focus — `title` alone is not,
+since browsers don't show it on keyboard focus). Known residual gap: a sighted keyboard user
+who isn't running a screen reader still has no on-screen disclosure of the reason on Tab-focus
+(no native browser affordance for that without a custom tooltip component) — accepted for now
+as a follow-up, since the two mechanisms above cover mouse users and AT users, which was the
+reported gap.
+
+Reason text per button (also `title` and the `aria-describedby` target):
+"Available once the agent has produced a diagnosis with a suggested remediation." (Apply Fix,
+no remediation yet), "This incident's current state doesn't allow applying a fix." (Apply Fix,
+remediation exists but state is wrong), "Available once the agent's diagnosis is awaiting
+review, or a fix has been applied." (Resolve), "This incident already reached a terminal
+state." (Abandon), "Acknowledge is only available while the incident is open or being
+diagnosed." (Acknowledge), and "A previous action is still submitting." (any button, while a
+different action's request is in flight — takes priority only when the state-based reason
+above doesn't already apply).
+
+**Responsive: below `--bp-md` (768px).** All four buttons don't fit on one row below tablet
+width — Acknowledge + Apply Suggested Fix keep sharing a row on top; Abandon + Resolve with
+Notes share a row on the bottom, with Resolve taking the larger share of the width and Abandon
+staying compact beside it, preserving "Resolve primary, Abandon subordinate" through the
+reflow. No font-size shrinking; button labels wrap onto a second line if needed rather than
+becoming illegible.
 
 ### 6.10 Resolve modal
 
@@ -869,6 +912,8 @@ incidents").
 | Disabled-button tooltip (fix, wrong state) | `This incident's current state doesn't allow applying a fix.` |
 | Disabled-button tooltip (resolve) | `Available once the agent's diagnosis is awaiting review, or a fix has been applied.` |
 | Disabled-button tooltip (abandon) | `This incident already reached a terminal state.` |
+| Disabled-button tooltip (acknowledge) | `Acknowledge is only available while the incident is open or being diagnosed.` |
+| Disabled-button tooltip (any, submit in flight) | `A previous action is still submitting.` |
 | Resolve modal confirmation line | `This resolution will be saved as a new memory — future similar incidents will be able to recall it.` |
 | Resolve modal submit | `Resolve & Save Memory` |
 | Resolve modal notes placeholder | `What fixed it? Be specific — this becomes searchable memory for the next incident like this one.` |

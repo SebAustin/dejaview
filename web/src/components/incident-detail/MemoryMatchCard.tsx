@@ -32,6 +32,18 @@ export function MemoryMatchCard({ match, isTopMatch, index }: MemoryMatchCardPro
   const className = `memory-match-card${isTopMatch ? " memory-match-card--top" : ""}`;
   const style = { animationDelay: `${entranceDelay}ms` };
 
+  // Solution-verifier residual UI oddity: below the top-match threshold, a card can BE a
+  // procedural memory that ranked into the raw vector top-k on its own merit — its `content`
+  // (the fix text) is already what's rendered as the card's title above, and `api/incidents.py`
+  // correctly reports `resolution: null` for it (it can't cite itself as "the fix for this
+  // card"; `fix.id == primary.id`). Rendering the generic empty-resolution callout under a
+  // title that already IS the fix text ("No recorded fix on file" directly beneath the fix)
+  // is self-contradictory, so this specific combination suppresses that callout rather than
+  // showing it. An episodic card with no procedural sibling recalled still gets the callout —
+  // that one has nothing else on the card describing a fix, so the honest "none on file" state
+  // is exactly right there.
+  const isSelfDescribingProceduralCard = match.kind === "procedural" && match.resolution === null;
+
   const content = (
     <>
       {isTopMatch && <span className="memory-match-card__eyebrow">BEST MATCH</span>}
@@ -53,13 +65,14 @@ export function MemoryMatchCard({ match, isTopMatch, index }: MemoryMatchCardPro
           />
         </div>
       </div>
-      {match.resolution ? (
+      {match.resolution && (
         <div className="memory-match-card__callout" style={{ animationDelay: `${countUpDelay + 700}ms` }}>
           <span className="memory-match-card__callout-label">✓ What fixed it last time</span>
           <p className="memory-match-card__callout-body">{match.resolution.text}</p>
           {href && <span className="memory-match-card__read-more">Read full resolution ↗</span>}
         </div>
-      ) : (
+      )}
+      {!match.resolution && !isSelfDescribingProceduralCard && (
         <div
           className="memory-match-card__callout memory-match-card__callout--empty"
           style={{ animationDelay: `${countUpDelay + 700}ms` }}

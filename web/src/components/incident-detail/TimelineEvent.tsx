@@ -17,8 +17,15 @@ function readNumber(payload: Record<string, unknown>, key: string): number | nul
   return typeof value === "number" ? value : null;
 }
 
-/** UX-SPEC §6.4: sequence number in mono to the left (surfaces FR-5's monotonic ordering),
- * timestamp right-aligned with an absolute-time tooltip, node colored/glyphed per variant. */
+/** UX-SPEC §6.4: sequence number in mono to the left (surfaces FR-5's monotonic ordering —
+ * genuinely meaningful, audit-trail-credibility content, not decoration), timestamp
+ * right-aligned with an absolute-time tooltip, node colored/glyphed per variant.
+ *
+ * The sequence number therefore carries real information and must clear AA contrast and stay
+ * in the accessibility tree: `--color-text-tertiary` (5.3:1 on canvas, tokens.css) rather than
+ * `--color-text-disabled` (2.73:1, reserved for genuinely decorative/disabled content), and no
+ * `aria-hidden`. The glyph node, by contrast, is purely redundant with the (also present)
+ * event-type content below it, so it stays `aria-hidden`. */
 export function TimelineEvent({ event }: TimelineEventProps) {
   const variant = eventTypeToVariant(event.event_type);
   const isError = event.payload.error === true;
@@ -29,7 +36,7 @@ export function TimelineEvent({ event }: TimelineEventProps) {
       <span className="timeline-event__node" style={{ color }} aria-hidden="true">
         {VARIANT_GLYPH[variant]}
       </span>
-      <span className="timeline-event__seq" aria-hidden="true">
+      <span className="timeline-event__seq" aria-label={`Event ${event.seq}`}>
         {String(event.seq).padStart(2, "0")}
       </span>
       <div className="timeline-event__content">

@@ -55,11 +55,14 @@
   color: var(--color-danger) !important;
 }
 
+/* Meaningful content (FR-5's monotonic ordering), not decoration — see TimelineEvent.tsx's
+   docstring — so this uses the AA-passing `--color-text-tertiary` (5.3:1 on canvas), not
+   `--color-text-disabled` (2.73:1, decorative-only per tokens.css). */
 .timeline-event__seq {
   grid-column: 1;
   font-family: var(--font-mono);
   font-size: var(--text-xs);
-  color: var(--color-text-disabled);
+  color: var(--color-text-tertiary);
   padding-left: var(--space-8);
   white-space: nowrap;
 }
