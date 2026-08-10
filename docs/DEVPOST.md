@@ -192,8 +192,9 @@ AWS SAM for the (not-yet-deployed) infrastructure.
    would faithfully replay the *identical deterministic crash* up to 3 times before giving up
    silently. Fixing it required guarding the whole per-step body, committing a terminal
    `failed` checkpoint on any non-lease exception, and pairing that with a Lambda-side fix
-   (`MaximumRetryAttempts: 0` + a DLQ) so a genuinely unrecoverable failure surfaces as a
-   CloudWatch alarm instead of vanishing. The human-facing side of the same fix is
+   (`MaximumRetryAttempts: 1` + a DLQ + an EventBridge-scheduled orphan sweeper) so a genuinely
+   unrecoverable failure surfaces as a CloudWatch alarm instead of vanishing, and a container
+   that dies with no exception at all — an OOM kill, a hard timeout — still gets reclaimed. The human-facing side of the same fix is
    `POST /incidents/{id}/abandon` — an escape hatch for the residual case where a person, not
    the system, needs to close out a triage nobody is finishing.
 6. **A parallel-tool-use event collision.** The model can request more than one tool call in a

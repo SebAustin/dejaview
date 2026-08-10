@@ -58,3 +58,30 @@ C1/H2/H4):
 - A message landing in the DLQ requires a human to look at it — there is no automated
   remediation. Acceptable for a hackathon-scale demo; a production system might add a
   scheduled re-driver for a specific, known-safe subset of DLQ failures.
+
+---
+
+## Amendment (2026-08-10) — retries `0` → `1`, and the sweeper now exists
+
+Two premises of the decision above have since changed. The core decision (a non-lease failure
+commits a *terminal* checkpoint rather than replaying forever) stands; these two details do not.
+
+1. **`MaximumRetryAttempts` is now `1`, not `0`.** The original rationale — "a checkpointed
+   `failed` run gains nothing from a blind async retry" — is right about the *common* case but
+   wrong about the double-failure case: if the failure-checkpoint commit itself doesn't land
+   (CockroachDB transiently unreachable), retries `0` leaves the run `running` with no second
+   chance. One retry is close to free, because `run_agent_loop` exits on a terminal run status
+   *before* calling Bedrock — so retrying an already-checkpointed run costs one invocation and
+   **zero model spend**, while genuinely rescuing the case where the checkpoint was lost.
+   The "a deterministic crash costs exactly 1 Bedrock call" consequence above still holds.
+
+2. **"No sweeper exists" is no longer true.** The Context cites the absence of a sweeper for
+   `status='running' AND locked_until < now()` as part of why the in-process guard had to carry
+   the whole burden. `agent/sweeper.py` + `SweeperFunction` (EventBridge-scheduled) now close
+   the one gap no in-process guard can cover: a container dying with *no Python exception at
+   all* — an OOM kill, a hard Lambda timeout, a deploy interrupt. It only ever hands an
+   already-lease-expired `run_id` to the ordinary continuation/`claim_lease` path, so it cannot
+   race a live container.
+
+Net: the system now has three layers — in-process terminal checkpointing (this ADR), one cheap
+Lambda-level retry, and a scheduled sweeper for exception-less deaths.

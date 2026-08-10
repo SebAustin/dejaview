@@ -258,9 +258,17 @@ Three independent mechanisms, each closing a different gap:
   which the loop's outer try/except (C1a) still catches.
 - **Lambda-level backstop** (`infra/template.yaml`, H4). `AgentFunction` is invoked only
   asynchronously, so it needs its own retry/failure policy: `EventInvokeConfig
-  .MaximumRetryAttempts: 0` (a checkpointed C1 failure gains nothing from a blind async retry)
-  plus an SQS dead-letter queue and a CloudWatch alarm (→ SNS) on any message landing there —
-  every unrecoverable failure now surfaces to an operator instead of vanishing into a log line.
+  .MaximumRetryAttempts: 1` plus an SQS dead-letter queue and a CloudWatch alarm (→ SNS) on any
+  message landing there — every unrecoverable failure now surfaces to an operator instead of
+  vanishing into a log line. The single retry is cheap because a checkpointed failure is
+  terminal: `run_agent_loop` exits on a terminal run status *before* calling Bedrock, so the
+  retry costs one invocation and zero model spend — while still rescuing the rare case where
+  even the failure-checkpoint commit didn't land (e.g. CockroachDB transiently unreachable).
+- **Orphan sweeper** (`agent/sweeper.py`, EventBridge-scheduled `SweeperFunction`). No
+  in-process guard can catch a container dying with *no* Python exception at all — an OOM kill,
+  a hard Lambda timeout, a deploy interrupt. The sweeper periodically finds runs left
+  `status='running'` with an expired lease and hands the `run_id` to the ordinary
+  continuation/`claim_lease` resume path, so it can never race a live container.
   `POST /incidents/{id}/abandon` (H5) is the human-facing counterpart: a one-call way to force
   any non-terminal incident to `stale` when a person, not the system, needs to close out a
   triage — see the [runbook](runbook.md) §4.1.

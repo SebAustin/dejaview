@@ -173,10 +173,12 @@ redirect it to a file.
 actual / 100% forecasted monthly spend.
 
 **Agent Lambda failure destination (H4, deployed only):** `AgentFunction` is configured with
-`EventInvokeConfig.MaximumRetryAttempts: 0` and an `OnFailure` destination pointing at an SQS
+`EventInvokeConfig.MaximumRetryAttempts: 1` and an `OnFailure` destination pointing at an SQS
 dead-letter queue (`AgentFunctionDlq`, 14-day retention). A message landing there means a run
-checkpointed itself `failed` and the (deliberately disabled) async retry didn't fire, or —
-worse — the failure was so severe even that checkpoint didn't land. `AgentFunctionDlqDepthAlarm`
+checkpointed itself `failed` and the single retry also gave up, or — worse — the failure was so
+severe even that checkpoint didn't land. Separately, `SweeperFunction` (EventBridge-scheduled,
+`agent/sweeper.py`) reclaims runs left `running` with an expired lease by a container that died
+without raising at all (OOM kill, hard timeout). `AgentFunctionDlqDepthAlarm`
 (CloudWatch, `ApproximateNumberOfMessagesVisible >= 1`) notifies the `OpsAlertsTopic` SNS topic
 (email, `BudgetNotificationEmail`) whenever this happens — treat any message in this queue as a
 signal to go investigate the referenced `run_id` in `agent_run_steps`/`incident_events`
@@ -235,7 +237,7 @@ whatever residual case still needs a person (see `docs/API.md`).
 | `scripts/smoke_bedrock.py` reports `SKIP (expected)` for Claude | Anthropic model access not yet approved on the AWS account (Titan is unaffected) | Not a bug — resubmit once Bedrock model access is approved. Everything else in the system (tests, `make demo-local`) works without it via the fake client. |
 | `sam validate` / `sam deploy` fails | No CockroachDB Cloud cluster / SSM parameters provisioned yet, or AWS credentials not configured | Deployment is prepared but not yet executed — work through §2.1's preconditions first; this is expected until that provisioning happens. |
 | Integration tests fail with "no cockroach binary on PATH" | `make test-integration` / `make test` needs a real `cockroach` binary | Install it (`brew install cockroachdb/tap/cockroach` or see cockroachlabs.com/docs/releases) or set `TEST_DATABASE_URL` to point at an already-running cluster. |
-| (Deployed) A message appears in `AgentFunctionDlq` / the DLQ depth alarm fires | An agent run's async invocation failed and gave up (`MaximumRetryAttempts: 0`, H4) — either it checkpointed itself `failed` cleanly, or failed too hard for even that | Inspect the referenced `run_id`'s `agent_run_steps`/`incident_events` for the failure detail (`agent/loop_recovery.py::abandon_run_on_error` records the exception type/message in the terminal step); if the incident itself is still stuck, use `POST /incidents/{id}/abandon` (§4.1) to give the human a clean exit. |
+| (Deployed) A message appears in `AgentFunctionDlq` / the DLQ depth alarm fires | An agent run's async invocation failed and gave up (`MaximumRetryAttempts: 1`, H4) — either it checkpointed itself `failed` cleanly, or failed too hard for even that | Inspect the referenced `run_id`'s `agent_run_steps`/`incident_events` for the failure detail (`agent/loop_recovery.py::abandon_run_on_error` records the exception type/message in the terminal step); if the incident itself is still stuck, use `POST /incidents/{id}/abandon` (§4.1) to give the human a clean exit. |
 
 ---
 
