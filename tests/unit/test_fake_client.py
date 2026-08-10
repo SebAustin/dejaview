@@ -221,6 +221,122 @@ def test_rule_based_client_honestly_reports_no_precedent_below_threshold() -> No
     assert "first time" in result.tool_uses[0].input["text"].lower()
 
 
+def test_rule_based_client_remediation_cites_the_procedural_fix_not_the_episodic_symptom() -> None:
+    """Regression test for the live-verified defect: a chaos-fired incident's top
+    `search_memory` match is routinely its own seeded EPISODIC twin (near-1.0 similarity,
+    symptom text only). The remediation must quote the PROCEDURAL/resolution memory for the
+    same source incident when one was recalled — not the episodic match just because it has
+    the higher similarity score.
+    """
+    incident = _incident()
+    search_turn = tool_use_turn([("search_memory", {"query_text": incident.description})])
+    source_incident_id = str(uuid4())
+    episodic_match = {
+        "id": "episodic-1",
+        "kind": "episodic",
+        "source_incident_id": source_incident_id,
+        "content": (
+            "inventory-service heap usage climbing steadily for the last 4 hours, "
+            "OOM-killed and restarted twice"
+        ),
+        "similarity": 1.0,
+    }
+    procedural_match = {
+        "id": "procedural-1",
+        "kind": "procedural",
+        "source_incident_id": source_incident_id,
+        "content": "raised the JVM heap limit and added an autoscaling rule for inventory-service",
+        "similarity": 0.81,
+    }
+    tool_result = {
+        "matches": [episodic_match, procedural_match],
+        "threshold": 0.75,
+        "any_above_threshold": True,
+    }
+    diagnosis_turn = tool_use_turn(
+        [
+            (
+                "propose_diagnosis",
+                {"text": "x", "cited_memory_ids": ["episodic-1"], "confidence": 1.0},
+            )
+        ]
+    )
+    messages = [
+        *initial_messages(incident),
+        {"role": "assistant", "content": search_turn.content},
+        tool_result_message(search_turn.content, [tool_result]),
+        {"role": "assistant", "content": diagnosis_turn.content},
+        tool_result_message(diagnosis_turn.content, [{"accepted": True}]),
+    ]
+    system = build_system_prompt(incident, similarity_threshold=0.75, max_steps=8)
+    client = RuleBasedLLMClient(similarity_threshold=0.75)
+
+    result = client.converse(
+        messages=messages, tools=[], system=system, max_tokens=10, temperature=0
+    )
+
+    assert result.tool_uses[0].name == "propose_remediation"
+    remediation = result.tool_uses[0].input
+    assert remediation["cited_memory_ids"] == ["procedural-1"]
+    assert "raised the JVM heap limit" in remediation["text"]
+    assert "OOM-killed and restarted twice" not in remediation["text"]
+
+
+def test_rule_based_client_remediation_is_honest_when_no_procedural_fix_was_recalled() -> None:
+    """When ONLY an episodic (symptom) memory is recalled above threshold, the remediation
+    must not masquerade as "apply the same fix as before: <symptom text>" — it must say
+    honestly that no recorded fix exists rather than quoting the symptom as a remediation.
+    """
+    incident = _incident()
+    search_turn = tool_use_turn([("search_memory", {"query_text": incident.description})])
+    episodic_only_match = {
+        "id": "episodic-1",
+        "kind": "episodic",
+        "source_incident_id": str(uuid4()),
+        "content": (
+            "inventory-service heap usage climbing steadily for the last 4 hours, "
+            "OOM-killed and restarted twice"
+        ),
+        "similarity": 1.0,
+    }
+    tool_result = {
+        "matches": [episodic_only_match],
+        "threshold": 0.75,
+        "any_above_threshold": True,
+    }
+    diagnosis_turn = tool_use_turn(
+        [
+            (
+                "propose_diagnosis",
+                {"text": "x", "cited_memory_ids": ["episodic-1"], "confidence": 1.0},
+            )
+        ]
+    )
+    messages = [
+        *initial_messages(incident),
+        {"role": "assistant", "content": search_turn.content},
+        tool_result_message(search_turn.content, [tool_result]),
+        {"role": "assistant", "content": diagnosis_turn.content},
+        tool_result_message(diagnosis_turn.content, [{"accepted": True}]),
+    ]
+    system = build_system_prompt(incident, similarity_threshold=0.75, max_steps=8)
+    client = RuleBasedLLMClient(similarity_threshold=0.75)
+
+    result = client.converse(
+        messages=messages, tools=[], system=system, max_tokens=10, temperature=0
+    )
+
+    assert result.tool_uses[0].name == "propose_remediation"
+    remediation = result.tool_uses[0].input
+    text = remediation["text"]
+    assert not text.startswith("Apply the same fix as before")
+    assert "OOM-killed and restarted twice" not in text
+    assert "no recorded fix" in text.lower()
+    # Still honest about *what* was recognized — cites the episodic match as evidence of
+    # precedent, just doesn't pretend it's a fix.
+    assert remediation["cited_memory_ids"] == ["episodic-1"]
+
+
 def test_rule_based_client_ends_the_turn_once_mark_state_has_been_called() -> None:
     incident = _incident()
     search_turn = tool_use_turn([("search_memory", {"query_text": incident.description})])

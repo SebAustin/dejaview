@@ -18,6 +18,7 @@ from typing import Any
 from uuid import uuid4
 
 from agent.llm_client import ConverseResult, ToolUseBlock
+from agent.memory_selection import best_procedural_fix
 
 EMBEDDING_DIM = 1024
 _WORD_RE = re.compile(r"[a-z0-9]+")
@@ -276,9 +277,18 @@ class RuleBasedLLMClient:
 
     Reads its own prior turns back out of `messages` (the loop's checkpoint-rebuilt history
     — no external state) to decide what to do next: search memory for the incident's own
-    description, cite the top match if it clears `similarity_threshold` (diagnosis +
-    remediation grounded in the recalled resolution), otherwise honestly say "first time
-    we've seen this", then hand off to a human.
+    description, cite the top match if it clears `similarity_threshold` (diagnosis grounded
+    in the recalled match, remediation grounded in a genuine PROCEDURAL/resolution memory for
+    that same source incident when one was recalled — see `agent.memory_selection`),
+    otherwise honestly say "first time we've seen this", then hand off to a human.
+
+    The top-similarity match (`top`) is often an EPISODIC memory — a record of what a prior
+    incident *looked like* — not a record of what fixed it; `chaos/seed.py` seeds an episodic
+    and a procedural sibling per historical incident, and a chaos-fired incident routinely
+    comes back a near-exact symptom-text twin of its own seeded episodic anchor (similarity
+    ~1.00). The diagnosis step legitimately quotes `top["content"]` either way (comparing
+    symptom to symptom is exactly what a diagnosis should do), but the remediation step must
+    never quote an episodic match as if it were a fix — see `converse()` below.
     """
 
     def __init__(
@@ -326,10 +336,25 @@ class RuleBasedLLMClient:
             return tool_use_turn([("propose_diagnosis", diagnosis_input)])
 
         if above_threshold and "propose_remediation" not in called:
-            text = f"Apply the same fix as before: {top['content']}"
-            return tool_use_turn(
-                [("propose_remediation", {"text": text, "cited_memory_ids": [top["id"]]})]
-            )
+            fix = best_procedural_fix(matches, top)
+            if fix is not None:
+                # A genuine procedural/resolution memory for the same source incident was
+                # recalled — ground the remediation in what actually fixed it, not the
+                # symptom `top` may be (the defect this branch exists to prevent).
+                text = f"Apply the same fix as before: {fix['content']}"
+                cited_memory_ids = [fix["id"]]
+            else:
+                # Only episodic (symptom) precedent was recalled — no recorded fix to
+                # reuse. Say so honestly rather than quoting the symptom back as if it
+                # were a remediation.
+                text = (
+                    f"Recognized a similar prior incident (similarity {top['similarity']:.2f}) "
+                    "but no recorded fix is on file for it — flagging for human review rather "
+                    "than guessing a remediation."
+                )
+                cited_memory_ids = [top["id"]]
+            remediation_input = {"text": text, "cited_memory_ids": cited_memory_ids}
+            return tool_use_turn([("propose_remediation", remediation_input)])
 
         if "mark_state" not in called:
             reason = (

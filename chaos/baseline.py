@@ -37,7 +37,8 @@ real `persist_step`, real CockroachDB vector recall as `chaos/demo_scenario.py`'
 `chaos/demo_scenario.py` already makes ("assumes `chaos.seed.seed_database` has already
 run"). `MemoryAutopilotLLMClient` grounds its remediation on the top-similarity match's own
 `source_incident_id`-linked procedural sibling WITHIN the `search_memory` result window
-(`_best_procedural_fix`, honestly using only what the tool already returned — see below).
+(`agent.memory_selection.best_procedural_fix`, honestly using only what the tool already
+returned — shared with `agent.fake_client.RuleBasedLLMClient`, see that module).
 `chaos.seed.seed_database` is idempotent by default (`reset_existing=True`, see its own
 docstring): repeated `make baseline` runs against the SAME already-seeded database replace
 the corpus 1:1 rather than accumulating duplicate near-identical anchor incidents, so the
@@ -66,6 +67,7 @@ from agent.config import SIMILARITY_THRESHOLD
 from agent.fake_client import end_turn, fake_embed, tool_use_turn
 from agent.llm_client import ConverseResult
 from agent.loop import run_agent_loop
+from agent.memory_selection import best_procedural_fix
 from agent.tools import SEARCH_MEMORY, TOOL_SPECS
 from api.agent_invoker import RecordingAgentInvoker
 from chaos.client import DirectFunctionPoster
@@ -154,25 +156,6 @@ def _tool_results_by_name(messages: list[dict[str, Any]]) -> dict[str, Any]:
     return results
 
 
-def _best_procedural_fix(matches: list[dict[str, Any]], primary: dict[str, Any]) -> dict[str, Any]:
-    """From an already-returned `search_memory` match list, prefer a `procedural` match
-    sharing the same `source_incident_id` as `primary` (i.e. "the fix for the SAME prior
-    incident we just recognized") over `primary` itself — grounds the remediation in the
-    actual historical fix rather than the symptom description, using ONLY what the tool
-    already returned (no extra DB read outside the tool's own contract).
-    """
-    same_incident_fix = next(
-        (
-            m
-            for m in matches
-            if m["kind"] == "procedural"
-            and m.get("source_incident_id") == primary.get("source_incident_id")
-        ),
-        None,
-    )
-    return same_incident_fix or primary
-
-
 # --- the two comparison-arm LLM clients -----------------------------------------------------
 
 
@@ -228,7 +211,7 @@ class MemoryAutopilotLLMClient:
             return tool_use_turn([("propose_diagnosis", diagnosis_input)])
 
         if above_threshold and "propose_remediation" not in called:
-            fix = _best_procedural_fix(matches, primary)
+            fix = best_procedural_fix(matches, primary) or primary
             text = f"Apply the same fix as before: {fix['content']}"
             remediation_input = {"text": text, "cited_memory_ids": [fix["id"]]}
             return tool_use_turn([("propose_remediation", remediation_input)])
