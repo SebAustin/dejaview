@@ -1,10 +1,27 @@
 """Pytest fixtures for integration tests: a local single-node CockroachDB cluster.
 
 Session-scoped: spawns `cockroach start-single-node --insecure` once per test session on a
-dedicated port + temp store dir (never touching any developer-run cluster on another port),
-applies `memory/schema.sql` (waiting for the vector-index background job), and yields a DSN.
-Set `TEST_DATABASE_URL` to point tests at an already-running cluster instead (CI/dev
+dedicated, OS-assigned free port + temp store dir (never touching any developer-run cluster on
+another port), applies `memory/schema.sql` (waiting for the vector-index background job), and
+yields a DSN. Set `TEST_DATABASE_URL` to point tests at an already-running cluster instead (CI/dev
 convenience) — in that case no process is spawned, only migrations are (re-)applied.
+
+Ports default to a fresh OS-assigned free port per session rather than a fixed default. A fixed
+port let a leftover cockroach process from a prior interrupted session (killed test run, crashed
+shell, etc.) silently masquerade as "this session's cluster": `_wait_for_port` only confirms that
+*something* answers on the port, not that it's the process this session just spawned — and a
+stale, unrelated cluster can vanish (or start erroring) at any point with no connection to
+anything the current session did. That produced the exact "cluster died mid-session for no
+apparent reason" pattern, cascading into a wall of individually-confusing psycopg errors instead
+of one clear diagnostic. Set `TEST_CRDB_PORT`/`TEST_CRDB_HTTP_PORT` to pin a specific port anyway
+(e.g. to point external tooling at a predictable address); you own any collisions in that case.
+
+If the cluster still dies mid-session for some other reason (resource limits, a genuine crash,
+manual `kill`), `db_conn` fails fast: the first DB-backed test to hit a connection error runs one
+bounded liveness re-check to rule out a one-off blip, then — if the cluster is truly gone —
+raises a single clear diagnostic (address, process exit status, a tail of the cockroach process's
+own captured output) and caches it so every later DB-backed test in the session fails fast with
+that same message instead of re-deriving its own confusing low-level traceback.
 """
 
 from __future__ import annotations
@@ -16,17 +33,25 @@ import subprocess
 import tempfile
 import time
 from collections.abc import Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
+from typing import NoReturn
 
 import psycopg
 import pytest
+from psycopg.conninfo import conninfo_to_dict
 
 from memory import connection as connection_module
 from memory.migrate import run_migrations
 
-DEFAULT_TEST_PORT = int(os.environ.get("TEST_CRDB_PORT", "26310"))
-DEFAULT_TEST_HTTP_PORT = int(os.environ.get("TEST_CRDB_HTTP_PORT", "26311"))
 STARTUP_TIMEOUT_SECONDS = 30.0
+
+#: Bounded re-probe `db_conn` performs before declaring the cluster dead (see module
+#: docstring) — short enough to not meaningfully slow a real failure down, long enough to
+#: not misdiagnose a one-off blip as a dead cluster.
+LIVENESS_RECHECK_TIMEOUT_SECONDS = 2.0
+
+_LOG_TAIL_LINES = 20
 
 _APP_TABLES = (
     "dejaview.api_usage",
@@ -50,83 +75,228 @@ def _wait_for_port(host: str, port: int, timeout: float) -> None:
     raise TimeoutError(f"cockroach did not open {host}:{port} within {timeout}s")
 
 
+def _find_free_port() -> int:
+    """Ask the OS for a free ephemeral TCP port on localhost (see module docstring)."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+        sock.bind(("localhost", 0))
+        return sock.getsockname()[1]
+
+
+def _resolve_test_ports() -> tuple[int, int]:
+    """SQL + HTTP ports for a locally spawned cluster: env override, else fresh free ports."""
+    sql_port = os.environ.get("TEST_CRDB_PORT")
+    http_port = os.environ.get("TEST_CRDB_HTTP_PORT")
+    return (
+        int(sql_port) if sql_port else _find_free_port(),
+        int(http_port) if http_port else _find_free_port(),
+    )
+
+
+def _tail_log(log_path: Path | None, lines: int = _LOG_TAIL_LINES) -> str:
+    """Best-effort tail of the cockroach process's captured stdout+stderr, for diagnostics."""
+    if log_path is None:
+        return "(no cockroach output captured: cluster was supplied externally)"
+    if not log_path.exists():
+        return "(no cockroach output captured: log file not found)"
+    content = log_path.read_text(errors="replace").splitlines()
+    if not content:
+        return "(cockroach produced no output)"
+    tail = "\n".join(content[-lines:])
+    return f"last {min(lines, len(content))} line(s) of cockroach output:\n{tail}"
+
+
 def _create_test_database(admin_dsn: str) -> None:
     with psycopg.connect(admin_dsn, autocommit=True) as conn, conn.cursor() as cur:
         cur.execute("CREATE DATABASE IF NOT EXISTS dejaview")
 
 
-def _spawn_local_cluster() -> tuple[subprocess.Popen[bytes], str]:
+def _spawn_local_cluster() -> tuple[subprocess.Popen[bytes], str, Path]:
+    """Start a dedicated single-node cluster; returns `(process, dsn, log_path)`.
+
+    Raises:
+        RuntimeError: `_wait_for_port` timed out, or a port collision let something else
+            answer on the chosen port while the process we spawned exited immediately —
+            either way, we refuse to silently hand back a DSN we don't actually control.
+    """
     cockroach_bin = shutil.which("cockroach")
     if cockroach_bin is None:
         pytest.skip("cockroach binary not found on PATH; skipping integration tests")
 
+    sql_port, http_port = _resolve_test_ports()
     store_dir = tempfile.mkdtemp(prefix="dejaview-test-crdb-")
-    proc = subprocess.Popen(
-        [
-            cockroach_bin,
-            "start-single-node",
-            "--insecure",
-            f"--store={store_dir}",
-            f"--listen-addr=localhost:{DEFAULT_TEST_PORT}",
-            f"--http-addr=localhost:{DEFAULT_TEST_HTTP_PORT}",
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
+    log_path = Path(store_dir) / "cockroach-process.log"
+    with log_path.open("wb") as log_file:
+        proc = subprocess.Popen(
+            [
+                cockroach_bin,
+                "start-single-node",
+                "--insecure",
+                f"--store={store_dir}",
+                f"--listen-addr=localhost:{sql_port}",
+                f"--http-addr=localhost:{http_port}",
+            ],
+            stdout=log_file,
+            stderr=subprocess.STDOUT,
+        )
+
     try:
-        _wait_for_port("localhost", DEFAULT_TEST_PORT, STARTUP_TIMEOUT_SECONDS)
+        _wait_for_port("localhost", sql_port, STARTUP_TIMEOUT_SECONDS)
     except TimeoutError:
         proc.terminate()
-        raise
-    admin_dsn = f"postgresql://root@localhost:{DEFAULT_TEST_PORT}/defaultdb?sslmode=disable"
+        raise RuntimeError(
+            f"cockroach did not open localhost:{sql_port} within {STARTUP_TIMEOUT_SECONDS}s\n"
+            f"{_tail_log(log_path)}"
+        ) from None
+
+    if proc.poll() is not None:
+        # localhost:{sql_port} answered (_wait_for_port succeeded) but the process we just
+        # spawned has already exited — something else is bound to that port. Proceeding would
+        # silently run the whole session against a cluster we neither own nor can tear down.
+        raise RuntimeError(
+            f"cockroach exited immediately (code {proc.returncode}) even though "
+            f"localhost:{sql_port} is accepting connections — a stale, unrelated process is "
+            f"likely already bound to that port. Free the port (or set TEST_CRDB_PORT to an "
+            f"unused one) and retry.\n{_tail_log(log_path)}"
+        )
+
+    admin_dsn = f"postgresql://root@localhost:{sql_port}/defaultdb?sslmode=disable"
     _create_test_database(admin_dsn)
-    dsn = f"postgresql://root@localhost:{DEFAULT_TEST_PORT}/dejaview?sslmode=disable"
-    return proc, dsn
+    dsn = f"postgresql://root@localhost:{sql_port}/dejaview?sslmode=disable"
+    return proc, dsn, log_path
+
+
+@dataclass
+class _ClusterHandle:
+    """Session-scoped record of the cluster DB-backed tests run against.
+
+    Turns "the cluster died mid-session" from ~N individually-confusing per-test tracebacks
+    into one clear, cached diagnostic — see the module docstring.
+    """
+
+    dsn: str
+    host: str
+    port: int
+    proc: subprocess.Popen[bytes] | None
+    log_path: Path | None
+    _dead_reason: str | None = field(default=None, init=False, repr=False)
+
+    def fail_if_confirmed_dead(self) -> None:
+        """Fail fast, with the cached diagnostic, if a prior test already confirmed death."""
+        if self._dead_reason is not None:
+            pytest.fail(self._dead_reason, pytrace=False)
+
+    def diagnose(self, cause: BaseException) -> NoReturn:
+        """Handle a connection failure: confirm death (once) and raise accordingly.
+
+        Runs one bounded liveness re-check. If the port still answers, this looks like a
+        one-off blip rather than a dead cluster — re-raise `cause` unmodified and don't cache
+        anything (caching a transient error as "the cluster is dead" would make the suite
+        flaky in the other direction). If the port is genuinely unreachable, build and cache
+        one clear diagnostic and fail with it; every later call in the session short-circuits
+        via `fail_if_confirmed_dead` before even attempting to connect.
+        """
+        if self._dead_reason is not None:
+            pytest.fail(self._dead_reason, pytrace=False)
+
+        try:
+            _wait_for_port(self.host, self.port, LIVENESS_RECHECK_TIMEOUT_SECONDS)
+        except TimeoutError:
+            pass
+        else:
+            raise cause
+
+        self._dead_reason = self._build_diagnostic(cause)
+        pytest.fail(self._dead_reason, pytrace=False)
+
+    def _build_diagnostic(self, cause: BaseException) -> str:
+        if self.proc is None:
+            process_status = (
+                "cluster was supplied externally via TEST_DATABASE_URL; no process to inspect"
+            )
+        else:
+            exit_code = self.proc.poll()
+            process_status = (
+                f"cockroach process exited with code {exit_code}"
+                if exit_code is not None
+                else "cockroach process is still running but the port stopped answering"
+            )
+        return (
+            f"the test CockroachDB at {self.host}:{self.port} stopped responding mid-session "
+            f"— this is a harness failure, not an application failure.\n"
+            f"{process_status}\n"
+            f"{_tail_log(self.log_path)}\n"
+            f"original error: {cause!r}"
+        )
 
 
 @pytest.fixture(scope="session")
-def crdb_dsn() -> Iterator[str]:
-    """Session-scoped DSN for a live, migrated CockroachDB instance.
-
-    Prefers `TEST_DATABASE_URL` if set; otherwise spawns a dedicated local single-node
-    cluster (`--store` in a fresh temp dir, ports `TEST_CRDB_PORT`/`TEST_CRDB_HTTP_PORT`,
-    default 26310/26311) for the duration of the test session and tears it down after.
-    """
+def _cluster_handle() -> Iterator[_ClusterHandle]:
+    """Session-scoped handle backing `crdb_dsn` and `db_conn`'s liveness diagnostics."""
     external_dsn = os.environ.get("TEST_DATABASE_URL")
     if external_dsn:
         run_migrations(dsn=external_dsn)
-        yield external_dsn
+        parsed = conninfo_to_dict(external_dsn)
+        yield _ClusterHandle(
+            dsn=external_dsn,
+            host=str(parsed.get("host") or "localhost"),
+            port=int(parsed.get("port") or 5432),
+            proc=None,
+            log_path=None,
+        )
         return
 
-    proc, dsn = _spawn_local_cluster()
+    proc, dsn, log_path = _spawn_local_cluster()
+    parsed = conninfo_to_dict(dsn)
+    handle = _ClusterHandle(
+        dsn=dsn,
+        host=str(parsed["host"]),
+        port=int(parsed["port"]),
+        proc=proc,
+        log_path=log_path,
+    )
     try:
         run_migrations(dsn=dsn)
-        yield dsn
+        yield handle
     finally:
         proc.terminate()
         try:
             proc.wait(timeout=10)
         except subprocess.TimeoutExpired:
             proc.kill()
-        shutil.rmtree(_store_dir_for(proc), ignore_errors=True)
-
-
-def _store_dir_for(proc: subprocess.Popen[bytes]) -> str:
-    """Best-effort extraction of the `--store=` arg used to launch `proc`, for cleanup."""
-    args = getattr(proc, "args", None) or []
-    for arg in args:
-        if isinstance(arg, str) and arg.startswith("--store="):
-            return arg.removeprefix("--store=")
-    return str(Path(tempfile.gettempdir()))
+        shutil.rmtree(log_path.parent, ignore_errors=True)
 
 
 @pytest.fixture
-def db_conn(crdb_dsn: str) -> Iterator[psycopg.Connection]:
-    """Function-scoped connection to the test cluster; wipes app tables before each test."""
-    conn = connection_module.connect(dsn=crdb_dsn, autocommit=False)
-    with conn.cursor() as cur:
-        cur.execute(f"TRUNCATE TABLE {', '.join(_APP_TABLES)} CASCADE")
-    conn.commit()
+def crdb_dsn(_cluster_handle: _ClusterHandle) -> str:
+    """DSN for a live, migrated CockroachDB instance backed by one cluster per session.
+
+    Function-scoped (re-invoked per test) even though the underlying cluster is spawned once
+    per session (`_cluster_handle`): re-checking `fail_if_confirmed_dead` on every test's setup
+    — not just once — is what lets tests that open their own connection straight from this DSN
+    (bypassing `db_conn`, e.g. concurrency tests needing several raw connections) also fail fast
+    with the cached diagnostic instead of their own raw psycopg traceback, once some earlier
+    test has already confirmed the cluster is dead. See the module docstring and
+    `_cluster_handle` for spawn, port-selection, and liveness-diagnostic behavior.
+    """
+    _cluster_handle.fail_if_confirmed_dead()
+    return _cluster_handle.dsn
+
+
+@pytest.fixture
+def db_conn(crdb_dsn: str, _cluster_handle: _ClusterHandle) -> Iterator[psycopg.Connection]:
+    """Function-scoped connection to the test cluster; wipes app tables before each test.
+
+    Fails fast with one clear, cached diagnostic (see `_ClusterHandle.diagnose`) instead of a
+    raw psycopg traceback if the cluster has died mid-session.
+    """
+    _cluster_handle.fail_if_confirmed_dead()
+    try:
+        conn = connection_module.connect(dsn=crdb_dsn, autocommit=False)
+        with conn.cursor() as cur:
+            cur.execute(f"TRUNCATE TABLE {', '.join(_APP_TABLES)} CASCADE")
+        conn.commit()
+    except psycopg.Error as exc:
+        _cluster_handle.diagnose(exc)
     yield conn
     conn.rollback()
     conn.close()
