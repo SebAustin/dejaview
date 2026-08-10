@@ -57,6 +57,25 @@ class MemoryMatch:
 
 
 @dataclass(frozen=True, slots=True)
+class LinkedMemory:
+    """A `dejaview.memories` row fetched by `source_incident_id` linkage rather than by
+    vector similarity — the procedural sibling of an episodic memory `vector_store.recall`
+    matched (or vice versa). Deliberately carries no `similarity` field of its own: a memory
+    reached by a join has no meaningful cosine distance to the query, and fabricating one
+    would misrepresent how it was actually found (see `agent.tools._search_memory`, which
+    labels these `retrieved_via: "linked_to_match"` and copies the linking match's score
+    explicitly rather than inventing a fresh one).
+    """
+
+    id: UUID
+    kind: str
+    source_incident_id: UUID | None
+    content: str
+    metadata: dict[str, Any]
+    created_at: datetime
+
+
+@dataclass(frozen=True, slots=True)
 class Resolution:
     """A row from `dejaview.resolutions`."""
 

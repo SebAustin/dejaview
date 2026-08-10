@@ -11,7 +11,9 @@ failure (its own internal try/except around every Bedrock/DB call). This handler
 lease was ever claimed (nothing to release — safe either way), and `invoke_continuation`
 itself raising (a self-invoke `lambda:Invoke` throttle) AFTER `run_agent_loop` already
 released the lease. It logs with `run_id` and re-raises rather than swallowing, so Lambda's
-own async-invoke failure path (H4: zero retries, DLQ, alarm) still fires for forensics.
+own async-invoke failure path (H4: `MaximumRetryAttempts: 1`, DLQ, alarm — see
+`infra/template.yaml`'s `AgentFunction.EventInvokeConfig` for why one retry, not zero, is now
+the right call) still fires for forensics.
 """
 
 from __future__ import annotations

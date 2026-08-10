@@ -109,7 +109,11 @@ TOOL_SPECS: list[dict[str, Any]] = [
                 "the top-K most similar to a query. ALWAYS call this before proposing a "
                 "diagnosis. Returns matches with a cosine similarity score in [0, 1] and "
                 "whether any match clears the 'seen this before' threshold — cite "
-                "similarity honestly; do not claim precedent below the threshold."
+                "similarity honestly; do not claim precedent below the threshold. Also "
+                "returns the recorded fix (a 'procedural' memory) for each recognized prior "
+                "incident, if one is on file, even if that fix text itself did not rank in "
+                "the top-K — these are labeled retrieved_via='linked_to_match' and carry "
+                "their linking match's similarity, not their own."
             ),
             "inputSchema": {
                 "json": {
@@ -264,17 +268,78 @@ def _clamp_top_k(raw: Any) -> int:
     return max(1, min(value, config.MAX_RECALL_TOP_K))
 
 
+def _procedural_sibling_matches_json(
+    conn, matches: list, existing_ids: set
+) -> list[dict[str, Any]]:
+    """Fetch the procedural (fix) memories linked by `source_incident_id` to the episodic
+    matches `recall` just found, and shape them into the same JSON dict shape as an ordinary
+    match — so `best_procedural_fix` and every existing consumer of `search_memory`'s
+    `matches` list (`agent.fake_client`, `chaos.baseline`, `api/incidents.py`'s read path)
+    keep working with zero changes: they already scan the flat `matches` list for a
+    `kind == "procedural"` entry sharing a `source_incident_id`.
+
+    This is the fix for the "recognized but no recorded fix on file" defect: recall is
+    symptom-to-symptom, so a procedural memory's FIX text routinely ranks far outside the raw
+    vector top-k against a SYMPTOM query, no matter how high `top_k` is raised — the fix has
+    to be reached by following the link from the episodic match that DID rank well, not by
+    hoping fix text scores high on symptom similarity.
+
+    Each entry is honestly labeled `retrieved_via: "linked_to_match"` and carries its linking
+    match's OWN similarity score (never a fabricated one of its own — a memory reached by a
+    join has no cosine distance to the query) plus `linked_from_match_id` naming that match.
+    One extra query for the whole batch (`vector_store.find_procedural_siblings`), not one
+    per match.
+    """
+    # The best (highest-similarity) match for each source_incident_id — a source incident can
+    # legitimately show up more than once in `matches` (e.g. both its episodic memory and a
+    # procedural memory rank inside top-k on their own merit); the strongest one is the most
+    # honest score to attribute a linked sibling to.
+    best_match_by_source_id: dict[Any, Any] = {}
+    for m in matches:
+        if m.source_incident_id is None:
+            continue
+        current_best = best_match_by_source_id.get(m.source_incident_id)
+        if current_best is None or m.similarity > current_best.similarity:
+            best_match_by_source_id[m.source_incident_id] = m
+
+    if not best_match_by_source_id:
+        return []
+
+    siblings = vector_store.find_procedural_siblings(
+        conn, source_incident_ids=list(best_match_by_source_id)
+    )
+    sibling_json = []
+    for sibling in siblings:
+        if sibling.id in existing_ids:
+            continue  # already surfaced by the vector search itself — don't duplicate
+        linking_match = best_match_by_source_id[sibling.source_incident_id]
+        sibling_json.append(
+            {
+                "id": str(sibling.id),
+                "kind": sibling.kind,
+                "source_incident_id": str(sibling.source_incident_id),
+                "content": sibling.content,
+                "metadata": sibling.metadata,
+                "similarity": round(linking_match.similarity, 6),
+                "retrieved_via": "linked_to_match",
+                "linked_from_match_id": str(linking_match.id),
+                "created_at": sibling.created_at.isoformat(),
+            }
+        )
+    return sibling_json
+
+
 def _search_memory(conn, llm_client, tool_input: dict[str, Any], similarity_threshold: float):
     query_text = _require_str(tool_input, "query_text")
     top_k = _clamp_top_k(tool_input.get("top_k"))
     embedding = llm_client.embed(query_text)
 
-    # Wall-clock timer around the vector-recall call ONLY (not the embed call) — this is
-    # the number the "Recalled Memories" panel surfaces as the recall latency chip
-    # (web/src/components/incident-detail/MemoryPanel.tsx). Persisted into the same
-    # `agent_run_steps.tool_result` JSONB payload `search_memory` already writes, so
-    # `api/incidents.py::build_incident_detail` can read it back per-run without a new
-    # column or migration.
+    # Wall-clock timer around the vector-recall call ONLY (not the embed call, not the
+    # procedural-siblings join below) — this is the number the "Recalled Memories" panel
+    # surfaces as the recall latency chip (web/src/components/incident-detail/MemoryPanel.tsx).
+    # Persisted into the same `agent_run_steps.tool_result` JSONB payload `search_memory`
+    # already writes, so `api/incidents.py::build_incident_detail` can read it back per-run
+    # without a new column or migration.
     recall_started_at = time.perf_counter()
     matches = vector_store.recall(conn, query_embedding=embedding, top_k=top_k)
     recall_latency_ms = round((time.perf_counter() - recall_started_at) * 1000, 3)
@@ -287,12 +352,16 @@ def _search_memory(conn, llm_client, tool_input: dict[str, Any], similarity_thre
             "content": m.content,
             "metadata": m.metadata,
             "similarity": round(m.similarity, 6),
+            "retrieved_via": "vector_search",
             # ISO string, not a `datetime` — this dict is persisted verbatim via
             # `psycopg.types.json.Jsonb`, which does not know how to encode `datetime`.
             "created_at": m.created_at.isoformat(),
         }
         for m in matches
     ]
+    existing_ids = {m.id for m in matches}
+    matches_json += _procedural_sibling_matches_json(conn, matches, existing_ids)
+
     result = {
         "matches": matches_json,
         "threshold": similarity_threshold,

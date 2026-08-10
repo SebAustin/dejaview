@@ -12,7 +12,7 @@ import math
 import psycopg
 import pytest
 
-from memory import vector_store
+from memory import incident_store, vector_store
 from tests.helpers import unit_vector
 
 pytestmark = pytest.mark.integration
@@ -70,3 +70,77 @@ def test_recall_respects_top_k(db_conn: psycopg.Connection) -> None:
     matches = vector_store.recall(db_conn, query_embedding=unit_vector(0), top_k=2)
 
     assert len(matches) == 2
+
+
+# --- find_procedural_siblings (procedural-fix recall by source_incident_id linkage) --------
+
+
+def test_find_procedural_siblings_returns_empty_for_no_source_ids(
+    db_conn: psycopg.Connection,
+) -> None:
+    assert vector_store.find_procedural_siblings(db_conn, source_incident_ids=[]) == []
+
+
+def test_find_procedural_siblings_excludes_episodic_and_unrelated_source_ids(
+    db_conn: psycopg.Connection,
+) -> None:
+    incident_a = incident_store.create_incident(
+        db_conn, service="svc", severity="sev2", title="a", description="a"
+    )
+    incident_b = incident_store.create_incident(
+        db_conn, service="svc", severity="sev2", title="b", description="b"
+    )
+    fix_a = vector_store.insert_memory(
+        db_conn,
+        kind="procedural",
+        content="fix for a",
+        embedding=unit_vector(1),
+        source_incident_id=incident_a.id,
+    )
+    vector_store.insert_memory(
+        db_conn,
+        kind="episodic",
+        content="symptom for a",
+        embedding=unit_vector(2),
+        source_incident_id=incident_a.id,
+    )
+    vector_store.insert_memory(
+        db_conn,
+        kind="procedural",
+        content="fix for an unrelated incident",
+        embedding=unit_vector(3),
+        source_incident_id=incident_b.id,
+    )
+
+    siblings = vector_store.find_procedural_siblings(db_conn, source_incident_ids=[incident_a.id])
+
+    assert [s.id for s in siblings] == [fix_a]
+    assert siblings[0].kind == "procedural"
+    assert siblings[0].source_incident_id == incident_a.id
+
+
+def test_find_procedural_siblings_batches_multiple_source_ids_in_one_call(
+    db_conn: psycopg.Connection,
+) -> None:
+    incidents = [
+        incident_store.create_incident(
+            db_conn, service="svc", severity="sev3", title=f"t{i}", description=f"d{i}"
+        )
+        for i in range(3)
+    ]
+    fix_ids = [
+        vector_store.insert_memory(
+            db_conn,
+            kind="procedural",
+            content=f"fix {i}",
+            embedding=unit_vector(10 + i),
+            source_incident_id=incident.id,
+        )
+        for i, incident in enumerate(incidents)
+    ]
+
+    siblings = vector_store.find_procedural_siblings(
+        db_conn, source_incident_ids=[incident.id for incident in incidents]
+    )
+
+    assert {s.id for s in siblings} == set(fix_ids)
