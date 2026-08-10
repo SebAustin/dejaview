@@ -214,6 +214,14 @@
   color: var(--color-success);
 }
 
+/* No procedural memory on file for this recalled incident (api/incidents.py's
+   `_project_memory_matches`: `resolution` is `null`) — an honest, muted "nothing to show"
+   state, never a fallback to the card's own (symptom) content. */
+.memory-match-card__callout-label--empty {
+  color: var(--color-text-tertiary);
+  font-weight: 600;
+}
+
 .memory-match-card__callout-body {
   font-size: var(--text-sm);
   color: var(--color-text-secondary);

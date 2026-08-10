@@ -92,20 +92,23 @@ const RESOLUTION_A_TEXT =
   "Restarted the connection pool, capped max connections to 80, and added a leak alert on " +
   "pool saturation > 90% for 5 minutes.";
 
-/** The procedural memory created from A's resolution (FR-6) — this is what B's recall returns. */
+/** Mirrors the real API contract (`api/incidents.py::_project_memory_matches`): ONE card per
+ * recalled incident — A's own EPISODIC (symptom) memory, carrying the real recall similarity
+ * — with A's PROCEDURAL (fix) memory projected onto it as `resolution`, never as a second,
+ * same-similarity card. This is what B's recall returns; the SC-1 "cites A" money shot. */
 export const memoryFromA: MemoryMatch = {
   id: fixtureId("mem"),
-  kind: "procedural",
+  kind: "episodic",
   source_incident_id: INCIDENT_A_ID,
-  content: RESOLUTION_A_TEXT,
+  content: incidentA.description,
   metadata: {
     service: "checkout-api",
     severity: "sev1",
     resolved_at: daysAgo(14),
-    resolution_summary: RESOLUTION_A_TEXT,
   },
   similarity: 0.92,
-  created_at: daysAgo(14),
+  created_at: daysAgo(14.2),
+  resolution: { memory_id: fixtureId("mem"), text: RESOLUTION_A_TEXT },
 };
 
 /** Incident G: an older, less-similar precedent (a different service, same failure family) so
@@ -126,17 +129,17 @@ const RESOLUTION_G_TEXT = "Increased pool size and added backpressure on the ref
 
 export const memoryFromG: MemoryMatch = {
   id: fixtureId("mem"),
-  kind: "procedural",
+  kind: "episodic",
   source_incident_id: INCIDENT_G_ID,
-  content: RESOLUTION_G_TEXT,
+  content: incidentG.description,
   metadata: {
     service: "auth-worker",
     severity: "sev3",
     resolved_at: daysAgo(51),
-    resolution_summary: RESOLUTION_G_TEXT,
   },
   similarity: 0.67,
-  created_at: daysAgo(51),
+  created_at: daysAgo(51.1),
+  resolution: { memory_id: fixtureId("mem"), text: RESOLUTION_G_TEXT },
 };
 
 /** Static board variety mirroring UX-SPEC §2.2's wireframe verbatim. */

@@ -68,8 +68,23 @@ export interface IncidentEvent {
   created_at: string;
 }
 
+/** The recorded fix for a recalled incident — a PROCEDURAL memory linked to the episodic
+ * match by `source_incident_id` (`agent/tools.py::_search_memory`,
+ * `memory/vector_store.py::find_procedural_siblings`), projected server-side onto its
+ * episodic sibling's dashboard card (`api/incidents.py::_project_memory_matches`) rather than
+ * rendered as a separate card. `null` when no procedural memory is on file for that incident
+ * — the dashboard must render "no recorded fix" in that case, never fall back to the card's
+ * own (symptom) `content`. */
+export interface MemoryResolution {
+  memory_id: string;
+  text: string;
+}
+
 /** A `memories` row joined with the cosine similarity computed for this incident's recall
- * (PLAN.md §3.2: `similarity = 1 - cosine_distance`, in [0, 1]). */
+ * (PLAN.md §3.2: `similarity = 1 - cosine_distance`, in [0, 1]) — one entry per RECALLED
+ * INCIDENT (not one per underlying `memories` row: `api/incidents.py::_project_memory_matches`
+ * collapses an episodic match and its linked procedural sibling into a single card so the
+ * "Recalled Memories" panel never renders the same incident twice). */
 export interface MemoryMatch {
   id: string;
   kind: MemoryKind;
@@ -79,11 +94,14 @@ export interface MemoryMatch {
     service?: string;
     severity?: Severity;
     resolved_at?: string;
-    resolution_summary?: string;
     [key: string]: unknown;
   };
   similarity: number;
   created_at: string;
+  /** The recorded fix for this incident, or `null` if none is on file (see
+   * {@link MemoryResolution}). Populates `MemoryMatchCard`'s "What fixed it last time"
+   * callout — never derived from `content`, which may be a symptom, not a fix. */
+  resolution: MemoryResolution | null;
 }
 
 export interface AgentRun {

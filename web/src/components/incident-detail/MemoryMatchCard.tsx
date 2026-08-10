@@ -26,8 +26,6 @@ export function MemoryMatchCard({ match, isTopMatch, index }: MemoryMatchCardPro
   const service = typeof match.metadata.service === "string" ? match.metadata.service : "unknown-service";
   const severity = (match.metadata.severity as Severity | undefined) ?? "sev4";
   const resolvedAt = typeof match.metadata.resolved_at === "string" ? match.metadata.resolved_at : match.created_at;
-  const summary =
-    typeof match.metadata.resolution_summary === "string" ? match.metadata.resolution_summary : match.content;
   const title = typeof match.metadata.title === "string" ? match.metadata.title : match.content.slice(0, 80);
 
   const href = match.source_incident_id ? `/incidents/${match.source_incident_id}` : undefined;
@@ -55,11 +53,22 @@ export function MemoryMatchCard({ match, isTopMatch, index }: MemoryMatchCardPro
           />
         </div>
       </div>
-      <div className="memory-match-card__callout" style={{ animationDelay: `${countUpDelay + 700}ms` }}>
-        <span className="memory-match-card__callout-label">✓ What fixed it last time</span>
-        <p className="memory-match-card__callout-body">{summary}</p>
-        {href && <span className="memory-match-card__read-more">Read full resolution ↗</span>}
-      </div>
+      {match.resolution ? (
+        <div className="memory-match-card__callout" style={{ animationDelay: `${countUpDelay + 700}ms` }}>
+          <span className="memory-match-card__callout-label">✓ What fixed it last time</span>
+          <p className="memory-match-card__callout-body">{match.resolution.text}</p>
+          {href && <span className="memory-match-card__read-more">Read full resolution ↗</span>}
+        </div>
+      ) : (
+        <div
+          className="memory-match-card__callout memory-match-card__callout--empty"
+          style={{ animationDelay: `${countUpDelay + 700}ms` }}
+        >
+          <span className="memory-match-card__callout-label memory-match-card__callout-label--empty">
+            No recorded fix on file
+          </span>
+        </div>
+      )}
     </>
   );
 

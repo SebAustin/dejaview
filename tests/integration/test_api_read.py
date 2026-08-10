@@ -7,7 +7,7 @@ import json
 import psycopg
 import pytest
 
-from agent.fake_client import FakeLLMClient, end_turn, tool_use_turn
+from agent.fake_client import FakeLLMClient, end_turn, fake_embed, tool_use_turn
 from agent.loop import run_agent_loop
 from api.agent_invoker import RecordingAgentInvoker
 from api.router import route
@@ -218,3 +218,133 @@ def test_recall_latency_ms_is_a_positive_number_after_a_run_calls_search_memory(
     assert body["memory_matches"]  # the seeded memory above was recalled
     for match in body["memory_matches"]:
         assert match["created_at"]  # required on the frontend's MemoryMatch type
+
+
+# --- Live-observed defect: `memory_matches` must show ONE card per recalled incident, with --
+# --- "what fixed it last time" sourced from the PROCEDURAL sibling, never the episodic ------
+# --- (symptom) content (api/incidents.py::_project_memory_matches). -------------------------
+
+_SOURCE_SYMPTOM_TEXT = "checkout-api database connection pool exhausted max connections reached"
+_SOURCE_FIX_TEXT = "raised max connections from 100 to 400 and added a circuit breaker"
+
+
+def _seed_recognized_incident_with_a_recorded_fix(db_conn: psycopg.Connection) -> None:
+    """Seed a prior, already-resolved incident with BOTH an episodic (symptom) memory and its
+    linked procedural (fix) memory — mirrors `chaos/seed.py`'s real seeding shape.
+    """
+    source_incident = incident_store.create_incident(
+        db_conn,
+        service="checkout-api",
+        severity="sev1",
+        title="DB connection pool exhausted",
+        description=_SOURCE_SYMPTOM_TEXT,
+    )
+    vector_store.insert_memory(
+        db_conn,
+        kind="episodic",
+        content=_SOURCE_SYMPTOM_TEXT,
+        # `FakeLLMClient.embed` is the real bag-of-words `fake_embed` (agent/fake_client.py),
+        # not a fixed test vector — embedding this memory with the SAME text the test's query
+        # will use guarantees cosine similarity 1.0 (a real, non-fabricated top rank),
+        # independent of `unit_vector`'s pseudo-random space `fake_embed` never touches.
+        embedding=fake_embed(_SOURCE_SYMPTOM_TEXT),
+        source_incident_id=source_incident.id,
+    )
+    vector_store.insert_memory(
+        db_conn,
+        kind="procedural",
+        content=_SOURCE_FIX_TEXT,
+        embedding=fake_embed(_SOURCE_FIX_TEXT),
+        source_incident_id=source_incident.id,
+    )
+
+
+def test_memory_matches_is_one_entry_per_source_incident_with_the_procedural_fix_as_resolution(
+    db_conn: psycopg.Connection,
+) -> None:
+    _seed_recognized_incident_with_a_recorded_fix(db_conn)
+    incident = incident_store.create_incident(
+        db_conn,
+        service="checkout-api",
+        severity="sev1",
+        title="DB connection pool exhausted again",
+        description=_SOURCE_SYMPTOM_TEXT,
+    )
+    run = run_store.create_run(db_conn, incident_id=incident.id)
+    llm = FakeLLMClient(
+        [
+            tool_use_turn([("search_memory", {"query_text": _SOURCE_SYMPTOM_TEXT})]),
+            end_turn("matches a prior incident"),
+        ]
+    )
+    run_agent_loop(db_conn, run.id, llm_client=llm, holder="h1")
+
+    response = route(
+        _get(f"/incidents/{incident.id}"), conn=db_conn, agent_invoker=None, llm_client=None
+    )
+    body = json.loads(response["body"])
+
+    matches = body["memory_matches"]
+    # Regression: this used to be TWO entries (the episodic match and its procedural sibling,
+    # both carrying the SAME similarity) for a single recalled incident.
+    source_ids = [m["source_incident_id"] for m in matches if m["source_incident_id"]]
+    assert len(source_ids) == len(set(source_ids)), (
+        f"expected at most one memory_matches entry per source incident, got {matches}"
+    )
+
+    recognized = next(m for m in matches if m["content"] == _SOURCE_SYMPTOM_TEXT)
+    assert recognized["kind"] == "episodic"
+    assert recognized["similarity"] > 0  # the episodic match's own, real cosine similarity
+    assert recognized["resolution"] is not None
+    assert recognized["resolution"]["text"] == _SOURCE_FIX_TEXT
+    # The exact live-observed bug: the callout text must never equal the symptom content.
+    assert recognized["resolution"]["text"] != recognized["content"]
+
+
+def test_memory_matches_resolution_is_none_when_no_procedural_sibling_is_on_file(
+    db_conn: psycopg.Connection,
+) -> None:
+    source_incident = incident_store.create_incident(
+        db_conn,
+        service="auth-worker",
+        severity="sev3",
+        title="Token refresh pool starvation",
+        description="auth worker pool starved under burst load",
+    )
+    vector_store.insert_memory(
+        db_conn,
+        kind="episodic",
+        content="auth worker pool starved under burst load",
+        embedding=fake_embed("auth worker pool starved under burst load"),
+        source_incident_id=source_incident.id,
+    )
+    # Deliberately no procedural sibling inserted for this source incident — never resolved.
+    incident = incident_store.create_incident(
+        db_conn,
+        service="auth-worker",
+        severity="sev3",
+        title="Token refresh pool starvation again",
+        description="auth worker pool starved under burst load",
+    )
+    run = run_store.create_run(db_conn, incident_id=incident.id)
+    llm = FakeLLMClient(
+        [
+            tool_use_turn(
+                [("search_memory", {"query_text": "auth worker pool starved under burst load"})]
+            ),
+            end_turn("matches a prior incident, no fix on file"),
+        ]
+    )
+    run_agent_loop(db_conn, run.id, llm_client=llm, holder="h1")
+
+    response = route(
+        _get(f"/incidents/{incident.id}"), conn=db_conn, agent_invoker=None, llm_client=None
+    )
+    body = json.loads(response["body"])
+
+    matches = body["memory_matches"]
+    assert matches  # the seeded episodic memory above was recalled
+    for match in matches:
+        # No procedural sibling exists anywhere in this test's data — never fall back to
+        # quoting the episodic (symptom) content as if it were a recorded fix.
+        assert match["resolution"] is None

@@ -16,6 +16,7 @@ from uuid import UUID
 
 import psycopg
 
+from agent.memory_selection import best_procedural_fix
 from api.auth import authenticate
 from api.errors import BadRequestError, NotFoundError
 from api.serialization import to_jsonable
@@ -81,10 +82,84 @@ def _latest_search_memory_result(steps: list[Any]) -> dict[str, Any] | None:
     return None
 
 
+def _project_memory_matches(raw_matches: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Collapse `search_memory`'s raw `matches` list into one dashboard card per RECALLED
+    INCIDENT (FR-9's "Recalled Memories" panel), pulling each card's "what fixed it last
+    time" text from its linked PROCEDURAL sibling rather than its own (often episodic/
+    symptom) content.
+
+    Live-observed regression this fixes: `agent/tools.py::_search_memory` legitimately
+    returns a procedural memory as its OWN separate entry in `matches` (labeled
+    `retrieved_via: "linked_to_match"`, `memory/vector_store.py::find_procedural_siblings`)
+    so the AGENT can ground a remediation on a real fix — see that module's docstring for why
+    fix text can't be found by vector search alone. Projecting that list 1:1 into dashboard
+    cards rendered EVERY recognized incident TWICE (its episodic and procedural memories as
+    two same-similarity cards — a linked entry has no cosine distance of its own, so the pair
+    look like duplicates) and showed the SYMPTOM as the episodic card's "what fixed it"
+    callout, because that callout used to fall back to the card's own `content`.
+
+    The dashboard (unlike the agent) wants a different shape: one card per incident, with the
+    genuine cosine similarity of whichever match in that group came from a real vector search
+    (never a fabricated one for a linked entry), plus a `resolution` field populated from
+    `agent.memory_selection.best_procedural_fix` — the SAME "is there an actual recorded fix"
+    policy the agent itself uses to avoid grounding on a symptom. `resolution` is `None` when
+    no procedural sibling was recalled for that incident; callers MUST NOT fall back to the
+    card's own `content` in that case (that fallback is precisely the defect being fixed).
+
+    `agent/tools.py`'s tool-result shape (what the MODEL sees) is untouched — this function
+    only reshapes the copy `api/incidents.py` hands to the dashboard.
+
+    Args:
+        raw_matches: The `matches` list exactly as persisted by `agent.tools._search_memory`.
+
+    Returns:
+        One dict per recalled incident (plus one per memory with no `source_incident_id`,
+        which can't be grouped), each `raw_matches` entry's fields plus `resolution`: either
+        `{"memory_id": str, "text": str}` (the procedural sibling) or `None`.
+    """
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    ungrouped: list[dict[str, Any]] = []
+    for match in raw_matches:
+        source_id = match.get("source_incident_id")
+        if source_id:
+            grouped.setdefault(source_id, []).append(match)
+        else:
+            ungrouped.append(match)
+
+    projected: list[dict[str, Any]] = []
+    for group in grouped.values():
+        # The card's own similarity/content must come from a match a vector search actually
+        # found (never a `linked_to_match` entry, whose "similarity" is copied from whichever
+        # match linked it in — honest for that purpose, but not this incident's own score).
+        # Every group is guaranteed at least one such match: a `linked_to_match` entry only
+        # exists because SOME vector-search match in this group had this `source_incident_id`
+        # (`agent.tools._procedural_sibling_matches_json`).
+        vector_search_matches = [m for m in group if m.get("retrieved_via") == "vector_search"]
+        candidates = vector_search_matches or group
+        primary = max(candidates, key=lambda m: m.get("similarity", 0.0))
+
+        fix = best_procedural_fix(group, primary)
+        resolution = (
+            {"memory_id": fix["id"], "text": fix["content"]}
+            if fix is not None and fix.get("id") != primary.get("id")
+            else None
+        )
+        projected.append({**primary, "resolution": resolution})
+
+    for match in ungrouped:
+        projected.append({**match, "resolution": None})
+
+    return projected
+
+
 def _extract_memory_matches(steps: list[Any]) -> list[dict[str, Any]]:
-    """The recalled-memory matches from the most recent `search_memory` call, or `[]`."""
+    """The recalled-memory matches from the most recent `search_memory` call, collapsed to one
+    dashboard card per recognized incident (`_project_memory_matches`), or `[]` if no run has
+    called `search_memory` yet.
+    """
     result = _latest_search_memory_result(steps)
-    return result.get("matches", []) if result else []
+    raw_matches = result.get("matches", []) if result else []
+    return _project_memory_matches(raw_matches)
 
 
 def _extract_recall_latency_ms(steps: list[Any]) -> float | None:
