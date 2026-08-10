@@ -99,11 +99,17 @@ user-gated). SC-7 is unverifiable without a git remote.**
 
 ## Build log (headline commands, all independently re-run by the orchestrator)
 
+> **These are point-in-time measurements, not perpetually-current facts.** Every number below —
+> and every test/coverage/commit count elsewhere in this document — was measured at the commit
+> stamped at the end of this section. They drifted silently across three consecutive verifier
+> rounds because they were written as if always true; treat any figure here as stale until
+> re-derived with `make ci`, `cd web && npm run test`, and `git rev-list --count`.
+
 ```
 $ make ci
 332 passed, 89.60% coverage (gate 80%)
 ruff check: All checks passed!
-ruff format --check: 95 files already formatted
+ruff format --check: 103 files already formatted
 pip-audit: No known vulnerabilities found
 
 $ cd web && npm ci && npx tsc -b --noEmit && npm run lint && npm run test && npm run build && npm audit --omit=dev

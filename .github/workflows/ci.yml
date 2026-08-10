@@ -60,12 +60,10 @@ jobs:
       - run: npm ci
         working-directory: web
       # Audits only the production dependency graph (`--omit=dev`) per SECURITY.md F5.
-      # KNOWN, currently unresolved finding as of this workflow change: react-router /
-      # react-router-dom < 7.19 (GHSA-qwww-vcr4-c8h2, HIGH) — the fix is a `web/package.json`
-      # dependency bump, out of scope for the change that added this gate (see the PR that
-      # introduced this comment for the full note). This step is intentionally left BLOCKING
-      # (not `continue-on-error`) so the finding stays visible until it's actually fixed,
-      # matching `pip-audit` above's "fails on any finding" behavior.
+      # Intentionally BLOCKING (not `continue-on-error`), matching `pip-audit` above: any
+      # production-dependency finding fails the build. This gate has already earned its
+      # keep — it caught react-router/react-router-dom GHSA-qwww-vcr4-c8h2 (HIGH), fixed
+      # by bumping to 7.18.2 in `18d3f1d` (see SECURITY.md F8). Currently 0 findings.
       - run: npm audit --omit=dev
         working-directory: web
 

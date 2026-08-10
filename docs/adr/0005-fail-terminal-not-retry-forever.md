@@ -1,4 +1,11 @@
-# ADR-0005: Non-lease step failures commit a terminal checkpoint; the Lambda never retries
+# ADR-0005: Non-lease step failures commit a terminal checkpoint (Lambda retries once)
+
+> **Superseded in part — read the [Amendment](#amendment-2026-08-10--retries-0--1-and-the-sweeper-now-exists) at the bottom before acting on this ADR.**
+> The core decision (a non-lease failure commits a *terminal* checkpoint rather than replaying
+> forever) still stands. Two details below are historical and no longer describe the system:
+> the Decision's `MaximumRetryAttempts: 0` is now **`1`**, and the Context's "no sweeper exists"
+> is no longer true (`agent/sweeper.py` + a scheduled `SweeperFunction` now exist). The original
+> title claimed "the Lambda never retries"; that is why it has been retitled.
 
 ## Context
 
