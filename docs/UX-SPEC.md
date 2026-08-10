@@ -398,6 +398,9 @@ materially change.
   --color-text-primary: #F4F6FB;    /* 17.9:1 on canvas */
   --color-text-secondary: #B7BFD1;  /* 10.5:1 on canvas */
   --color-text-tertiary: #7C86A0;   /* 5.3:1 on canvas — safe for small text */
+  --color-text-tertiary-raised: #8A95B1; /* 4.85:1 on surface-3, the lightest/worst-case
+    raised surface — use for tertiary text on ANY raised surface (surface-1/2/3), never
+    --color-text-tertiary, which is only verified against canvas (see §5.1) */
   --color-text-disabled: #4F5872;   /* decorative/disabled only, not required to pass AA */
 
   /* ---- Accent (primary interactive) ---- */
@@ -533,9 +536,25 @@ second automated pass is required before shipping.
 | `--color-severity-1` on canvas | 5.3:1 | severity label text, not just fill | AA (normal text) |
 | `--color-border-interactive` (#5B6580) on canvas | 3.3:1 | input borders, non-text UI boundaries | AA (1.4.11, ≥3:1) |
 | `--color-border-default` (#2E3546) on canvas | 1.6:1 | **decorative dividers only** — do not rely on this for any boundary a user must perceive to operate the UI |
+| `--color-text-tertiary` on **`--color-bg-surface-3`** (#232938) | **3.99:1** | — | **FAILS AA for normal/small text (needs 4.5:1)** — do not use; see rule below |
+| `--color-text-tertiary-raised` on `--color-bg-surface-3` (#232938) | 4.85:1 | meta/caption text **on any raised surface** (latency chip, and any tertiary text sitting on surface-1/2/3) | AA (normal text) |
+
+**Rule: pick the pair against the actual background, not just canvas.** Text never renders
+directly on `--color-bg-canvas` once it's inside a card, panel, modal, or sticky bar — those
+surfaces (`--color-bg-surface-1` #12161F, `-2` #1A1F2B, `-3` #232938) are progressively
+*lighter* than canvas, which shrinks the contrast ratio for light-on-dark text even though the
+text color didn't change. Concretely: `--color-text-tertiary` clears AA against canvas (5.3:1)
+and against surface-1 (4.98:1), is a razor-thin pass against surface-2 (4.53:1 — re-verify
+before changing either value), and **fails** against surface-3 (3.99:1). This is exactly the
+bug this table missed before: **any text-on-raised-surface pair must be computed against that
+surface's own hex, not assumed safe by inheritance from the canvas row above.** Use
+`--color-text-tertiary-raised` (verified against surface-3, the lightest/worst-case raised
+surface, so it's automatically safe on surface-1/2 too) for tertiary-weight text anywhere it
+sits on a raised surface.
 
 Action for build: any text color not in this table (e.g., severity-2/3/4, state colors used
-as label text rather than dot fills) must be spot-checked before use as text; several of the
+as label text rather than dot fills) must be spot-checked before use as text — against the
+*actual* background it renders on, per the rule above, not canvas by default. Several of the
 lighter values (`#FB923C`, `#FACC15`, `#94A3B8`) are expected to pass comfortably given their
 lightness, but verify rather than assume. Colors used only as small dot/fill indicators
 (≤~12px) alongside a text label are exempt from the text-contrast requirement but should still

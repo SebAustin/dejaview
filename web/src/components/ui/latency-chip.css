@@ -5,7 +5,10 @@
   padding: var(--space-1) var(--space-2);
   border-radius: var(--radius-sm);
   background: var(--color-bg-surface-3);
-  color: var(--color-text-tertiary);
+  /* Raised-surface text token, not --color-text-tertiary: this chip sits on
+     --color-bg-surface-3, and tertiary-on-canvas only clears 3.99:1 there (fails AA for
+     12px text). See docs/UX-SPEC.md §5.1 raised-surface row. */
+  color: var(--color-text-tertiary-raised);
   font-family: var(--font-mono);
   font-size: var(--text-xs);
 }

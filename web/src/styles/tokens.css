@@ -17,6 +17,10 @@
   --color-text-primary: #f4f6fb; /* 17.9:1 on canvas */
   --color-text-secondary: #b7bfd1; /* 10.5:1 on canvas */
   --color-text-tertiary: #7c86a0; /* 5.3:1 on canvas — safe for small text */
+  --color-text-tertiary-raised: #8a95b1; /* 4.85:1 on --color-bg-surface-3 (#232938, the
+    lightest/worst-case raised surface) — use instead of --color-text-tertiary any time
+    small tertiary text sits on a raised surface (surface-1/2/3), not the canvas; see
+    docs/UX-SPEC.md §5.1 raised-surface row */
   --color-text-disabled: #4f5872; /* decorative/disabled only, not required to pass AA */
 
   /* ---- Accent (primary interactive) ---- */

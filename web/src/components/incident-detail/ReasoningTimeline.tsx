@@ -32,7 +32,7 @@ export function ReasoningTimeline({ events }: ReasoningTimelineProps) {
 
   return (
     <div>
-      <h3 className="diagnosis-card__section-title">Reasoning timeline</h3>
+      <h2 className="diagnosis-card__section-title">Reasoning timeline</h2>
       <div aria-live="polite" className="visually-hidden">
         {message}
       </div>
