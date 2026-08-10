@@ -9,14 +9,15 @@ by the orchestrator (not just taken on a subagent's word) as of this writing.
 | Phase | Result |
 |---|---|
 | Plan loop | **PASS**, 94/100, 2 iterations ([PLAN.md](PLAN.md) revision log) |
-| Build & verify loop | **SOLID**, 97/100, 1 iteration (solution-verifier, independently re-run) |
+| Build & verify loop | **SOLID**, 97/100 (initial build) — but see the two later FIX rounds below; that verdict did not hold up |
+| Review & enhance pass | 3 verifier rounds: **FIX 67/100** → **FIX 81/100** → *(re-verification pending)*. The 97/100 SOLID was later shown to contain a demo-blocking bug and, in a subsequent round, an unclosed CRITICAL whose fix had been asserted but not implemented. Both were caught only by re-verification and live testing. |
 | Security audit (STRIDE) | 0 Critical, 0 open High in code; 1 High deploy-gated (F2, [SECURITY.md](SECURITY.md)) |
 | Robustness review (2nd pass) | 1 Critical + 4 High + 4 Medium + 1 Low — **all found and fixed** ([SECURITY.md §8](SECURITY.md)) |
 | CockroachDB expert review | 6 findings (0 Critical/High), 3 applied ([docs/COCKROACHDB_REVIEW.md](docs/COCKROACHDB_REVIEW.md)) |
 | Deployment | **Prepared, not executed** — gated on user go-ahead + pending cloud access |
 | Docs | Complete (README, ARCHITECTURE, ADRs, DEVPOST, VIDEO_SCRIPT, runbook, API reference, SECURITY) |
 
-26 commits on `main`, plus 18 on the `enhance/review-pass` branch (44 total at HEAD). No remote
+26 commits on `main`, plus 28 on the `enhance/review-pass` branch (54 total at HEAD). No remote
 configured yet (local-only repo).
 
 ## Success criteria (REQUIREMENTS.md)
@@ -27,7 +28,7 @@ configured yet (local-only repo).
 | SC-2 | Vector index used, not full scan | ✅ **PASS** | `tests/integration/test_vector_index.py` asserts `vector search` plan node. Independently re-verified live by both the orchestrator and the CockroachDB Agent Skills review. |
 | SC-3 | **All 4** targeted CockroachDB tools evidenced | ❌ **NOT MET (2 of 4)** | Met: Distributed Vector Indexing (production path, `EXPLAIN`-verified) and the Agent Skills Repo (`docs/COCKROACHDB_REVIEW.md`, substantive, live-verified). Not met: `ccloud` CLI (user login never completed) and the Managed MCP Server (never configured). Honestly reported the same way in README/DEVPOST — not padded. **Note:** the hackathon's own eligibility floor is ≥2 tools, which this clears; SC-3 as written in REQUIREMENTS.md set a stricter internal bar of 4, and that bar is not met. |
 | SC-4 | Deployed URL live | ❌ **NOT MET** | Deployment prepared (`infra/template.yaml` validated, `sam build` succeeds) but not executed — gated on user go-ahead and pending CockroachDB Cloud + Bedrock Anthropic access. See "Deferred" below. |
-| SC-5 | Lint + tests + coverage gate | ✅ **PASS** | `make ci`: 292 tests, 89.17% coverage (gate 80%), ruff clean, pip-audit clean. Re-run independently by the orchestrator, not just reported. |
+| SC-5 | Lint + tests + coverage gate | ✅ **PASS** | `make ci`: 332 tests, 89.60% coverage (gate 80%), ruff clean, pip-audit clean. Re-run independently by the orchestrator, not just reported. |
 | SC-6 | Resumability demonstrated | ✅ **PASS** | `tests/integration/test_resumability.py` (mid-run crash, zero duplicate side-effects) + `test_persist_step.py`'s new lease-fencing test (stale holder rejected after reclaim). Both re-verified passing after the fencing fix. |
 | SC-7 | CI green on `main` | ⚠️ **UNVERIFIABLE HERE** | No git remote configured — no GitHub Actions run exists to inspect. `make ci` (the local equivalent of the workflow) is green, including the now-added `web`/`security`/`secrets` jobs re-run locally (`npm ci && npx tsc -b --noEmit && npm run lint && npm run test && npm run build`, `npm audit --omit=dev`). |
 | SC-8 | License at repo root | ✅ **PASS** | `LICENSE`, MIT, visible at root. |
@@ -40,7 +41,7 @@ user-gated). SC-7 is unverifiable without a git remote.**
 ## What's built and verified (local-first, cloud-deployable)
 
 - Full memory layer (7 tables, vector index, transactional retry, idempotency keys) against a
-  real local CockroachDB — 292 tests, 89.17% coverage.
+  real local CockroachDB — 332 tests, 89.60% coverage.
 - Step-checkpointed, lease-fenced, resumable Bedrock Converse agent loop — kill/resume and
   concurrent-delivery correctness both proven under real fault injection, not just happy-path.
   A second, later robustness pass closed a class of failure-recovery gaps (a non-lease
@@ -100,13 +101,13 @@ user-gated). SC-7 is unverifiable without a git remote.**
 
 ```
 $ make ci
-292 passed in 184.32s, 89.17% coverage (gate 80%)
+332 passed, 89.60% coverage (gate 80%)
 ruff check: All checks passed!
 ruff format --check: 95 files already formatted
 pip-audit: No known vulnerabilities found
 
 $ cd web && npm ci && npx tsc -b --noEmit && npm run lint && npm run test && npm run build && npm audit --omit=dev
-tsc: clean | oxlint: 0 errors (2 fast-refresh warnings, non-blocking) | vitest: 58 passed (11 files)
+tsc: clean | oxlint: 0 errors (2 fast-refresh warnings, non-blocking) | vitest: 102 passed (12 files)
 build: 87.48kB gz JS / 27.11kB gz CSS | npm audit --omit=dev: found 0 vulnerabilities
 
 $ make demo-local   (against a real local CockroachDB, run twice on separate clusters)

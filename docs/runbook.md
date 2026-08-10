@@ -77,7 +77,7 @@ which of the two is currently reachable without spending a full demo run.
 ### 1.6 Tests and CI-equivalent checks
 
 ```bash
-make ci              # lint + format-check + full coverage-gated suite (292 tests) + pip-audit
+make ci              # lint + format-check + full coverage-gated suite (332 tests) + pip-audit
 make test-unit        # fast, no DB
 make test-integration # needs a local cockroach binary (or TEST_DATABASE_URL)
 cd web && npm test    # dashboard unit/component tests — wired into CI's `web` job
