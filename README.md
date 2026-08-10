@@ -216,7 +216,7 @@ together, an 80% gate on `memory/` + `agent/` + `api/`), and `pip-audit`. See th
 coverage percentage.
 
 `.github/workflows/ci.yml` also runs a `web` job (`npm ci`, `npx tsc -b --noEmit`,
-`npm run lint` (oxlint), `npm run test` (vitest, 102 tests / 12 files), `npm run build`) and a
+`npm run lint` (oxlint), `npm run test` (vitest, 119 tests / 13 files), `npm run build`) and a
 `secrets` job (`gitleaks`, pinned to a specific commit SHA, scanning full git history) —
 closing SECURITY.md F5. The `security` job also runs `npm audit --omit=dev` in `web/`
 alongside `pip-audit`. That gate caught a real finding while it was being wired in —
