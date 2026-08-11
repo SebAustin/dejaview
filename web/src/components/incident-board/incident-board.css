@@ -49,23 +49,26 @@
 
 /* `<select multiple>` renders as a native scrollable listbox where the block padding above
    is folded into `clientHeight` once for the whole scrollable list, not once per visible
-   row. That desyncs `clientHeight` from the space actually available to draw `size="2"`
-   rows: measured 52px client height with an 18px option row -> only 44px of drawable row
-   space (2.44 rows), so the second row's bottom ~8px was sliced off at every viewport width
-   (width-independent — a rendering-model bug, not a breakpoint bug). Moving the vertical
-   padding onto each `<option>` (where the browser *does* fold it into every row's own box)
-   and giving the box an explicit border-box height that is an exact multiple of one row
-   makes two full rows render with no clipping. Verified in Chromium at
-   375/768/1024/1440/1920px. */
+   row, which desyncs `clientHeight` from the space actually available to draw `size="2"`
+   rows and clips part of a row that should be fully hidden below the fold. Moving the
+   vertical padding onto each `<option>` (where the browser *does* fold it into every row's
+   own box) fixes that desync.
+   Do NOT also give the select an explicit `height:` computed from an assumed per-row content
+   height (e.g. `calc(2 * (padding + line-height) + border)`): Chromium ignores `line-height`
+   on `<option>` inside a native multi-select listbox (computed style stays `normal`
+   regardless of what's declared — verified via getComputedStyle), so any formula that bakes
+   in a specific line-height number silently drifts from the real per-row height (measured
+   25px real vs. an assumed 26px), leaving a ~2px sliver of the row after the last visible one
+   peeking above the clip line at every width. Leaving `height` unset instead lets the browser
+   auto-size the listbox to exactly `size` full rows using its own (correct, if opaque)
+   per-row math — verified in Chromium at 375/768/1024/1440/1920px: `clientHeight` lands on
+   exactly 2 * (real option row height), not 2px short. */
 .filter-bar__select[multiple] {
   padding-block: 0;
-  height: calc(2 * (var(--space-1) * 2 + 1.125rem) + 2px);
-  box-sizing: border-box;
 }
 
 .filter-bar__select[multiple] option {
   padding-block: var(--space-1);
-  line-height: 1.125rem;
 }
 
 .board__group-label {

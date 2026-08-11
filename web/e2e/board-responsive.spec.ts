@@ -110,6 +110,45 @@ test.describe("Defect 1 — board table semantics survive the mobile card reflow
   });
 });
 
+test.describe("Defect 2 — FilterBar multi-select renders exactly `size` full rows, no clipped sliver", () => {
+  for (const width of BREAKPOINTS.filter((w) => w !== 320)) {
+    test(`filter-severity shows exactly 2 full option rows at ${width}px`, async ({ page }) => {
+      await page.setViewportSize({ width, height: 900 });
+      await page.goto("/");
+      await page.waitForLoadState("networkidle");
+
+      const measurement = await page.evaluate(() => {
+        const select = document.getElementById("filter-severity") as HTMLSelectElement;
+        const options = Array.from(select.querySelectorAll("option"));
+        const optionHeight = options[0]?.getBoundingClientRect().height ?? 0;
+        const selectRect = select.getBoundingClientRect();
+        const borderTop = parseFloat(getComputedStyle(select).borderTopWidth);
+        // The bottom edge of the visible (non-scrolled) content box, in viewport coordinates.
+        const clipBottom = selectRect.top + borderTop + select.clientHeight;
+        const thirdOption = options[2];
+        // How much of the row *after* the last visible one still pokes above the clip line —
+        // must be 0px. A `line-height` regression on `.filter-bar__select[multiple] option`
+        // (Chromium ignores it there — see incident-board.css) desyncs the assumed row height
+        // from the real one and reintroduces a sliver here.
+        const thirdRowVisiblePx = thirdOption
+          ? Math.max(0, Math.min(thirdOption.getBoundingClientRect().bottom, clipBottom) - thirdOption.getBoundingClientRect().top)
+          : 0;
+        return {
+          clientHeight: select.clientHeight,
+          optionHeight,
+          thirdRowVisiblePx,
+        };
+      });
+
+      expect(measurement.thirdRowVisiblePx, "no sliver of the row past size=2 should be visible").toBe(0);
+      expect(
+        measurement.clientHeight,
+        `clientHeight (${measurement.clientHeight}) should be exactly 2 full option rows (${measurement.optionHeight}px each)`,
+      ).toBe(2 * measurement.optionHeight);
+    });
+  }
+});
+
 test.describe("Defect 6 — timeline event sequence number is exposed to the accessibility tree", () => {
   test("the seq label reads as real text content, not a dropped aria-label", async ({ page }) => {
     await page.goto(DETAIL_ROUTE);
