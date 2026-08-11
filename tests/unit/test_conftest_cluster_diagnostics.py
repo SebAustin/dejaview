@@ -1,16 +1,18 @@
-"""Unit tests for tests/conftest.py's cluster-liveness diagnostics (Defect 8).
+"""Unit tests for tests/conftest.py's cluster-liveness diagnostics (Defects 8 and 5).
 
 Pure-logic coverage for the pieces that turn "the test CockroachDB died mid-session" from a
 wall of confusing per-test psycopg tracebacks into one clear, cached diagnostic — see
 tests/conftest.py's module docstring for the full rationale and reproduction. No live
 CockroachDB is required here: `_ClusterHandle.diagnose`'s liveness re-check is exercised via a
-monkeypatched `_wait_for_port`, not a real cluster.
+monkeypatched `_probe_connection_alive` (a real `psycopg.connect` + `SELECT 1` in production,
+not a bare TCP handshake — see Defect 5), not a real cluster.
 """
 
 from __future__ import annotations
 
 import socket
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -115,6 +117,38 @@ def test_resolve_test_ports_picks_fresh_ports_when_unset(monkeypatch: pytest.Mon
     assert 0 < http_port < 65536
 
 
+# --- _probe_connection_alive (Defect 5) -----------------------------------------------------
+
+
+def test_probe_connection_alive_returns_false_quickly_for_a_closed_port() -> None:
+    """No live CockroachDB needed: nothing listens on this freshly-allocated port, so the
+    probe must fail fast (bounded by `timeout`) rather than hang, and must not raise."""
+    port = conftest._find_free_port()
+    dsn = f"postgresql://root@localhost:{port}/dejaview?sslmode=disable"
+
+    start = time.monotonic()
+    alive = conftest._probe_connection_alive(dsn, timeout=1.0)
+    elapsed = time.monotonic() - start
+
+    assert alive is False
+    assert elapsed < 5.0  # generous bound; real failure is near-instant (connection refused)
+
+
+def test_probe_connection_alive_returns_false_for_a_non_postgres_listener() -> None:
+    """A socket that accepts the TCP handshake but never speaks the Postgres wire protocol
+    (e.g. a draining node's still-open listener) must still be classified as dead — this is
+    exactly the TCP-vs-SQL distinction Defect 5 fixes `diagnose`'s liveness re-check to make."""
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("localhost", 0))
+        listener.listen(1)
+        port = listener.getsockname()[1]
+        dsn = f"postgresql://root@localhost:{port}/dejaview?sslmode=disable"
+
+        alive = conftest._probe_connection_alive(dsn, timeout=1.0)
+
+        assert alive is False
+
+
 # --- _ClusterHandle --------------------------------------------------------------------------
 
 
@@ -124,14 +158,15 @@ def test_fail_if_confirmed_dead_is_a_no_op_before_any_failure_was_diagnosed() ->
     handle.fail_if_confirmed_dead()  # must not raise
 
 
-def test_diagnose_reraises_the_original_error_when_the_port_is_actually_still_reachable(
+def test_diagnose_reraises_the_original_error_when_the_probe_still_succeeds(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A single flaky connection attempt against a cluster that's actually fine shouldn't be
-    mistaken for the whole cluster having died — the liveness re-check should see it's
-    reachable and let the original error stand on its own, uncached."""
+    mistaken for the whole cluster having died — the liveness re-check should see the real
+    `psycopg.connect` + `SELECT 1` succeed and let the original error stand on its own,
+    uncached."""
     handle = _make_handle(proc=_FakeProcess(None), log_path=None)
-    monkeypatch.setattr(conftest, "_wait_for_port", lambda *a, **k: None)
+    monkeypatch.setattr(conftest, "_probe_connection_alive", lambda *a, **k: True)
     cause = _fake_error("connection reset")
 
     with pytest.raises(type(cause)):
@@ -140,17 +175,13 @@ def test_diagnose_reraises_the_original_error_when_the_port_is_actually_still_re
     handle.fail_if_confirmed_dead()  # still a no-op: nothing was cached
 
 
-def test_diagnose_fails_with_one_clear_message_when_the_port_is_unreachable(
+def test_diagnose_fails_with_one_clear_message_when_the_probe_confirms_death(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     log_path = tmp_path / "cockroach.log"
     log_path.write_text("panic: pebble: could not open store\n")
     handle = _make_handle(proc=_FakeProcess(1), log_path=log_path, port=26399)
-    monkeypatch.setattr(
-        conftest,
-        "_wait_for_port",
-        lambda *a, **k: (_ for _ in ()).throw(TimeoutError("nope")),
-    )
+    monkeypatch.setattr(conftest, "_probe_connection_alive", lambda *a, **k: False)
     cause = _fake_error("server closed the connection unexpectedly")
 
     with pytest.raises(pytest.fail.Exception) as exc_info:
@@ -163,18 +194,39 @@ def test_diagnose_fails_with_one_clear_message_when_the_port_is_unreachable(
     assert "pebble: could not open store" in message
 
 
+def test_diagnose_probes_with_a_real_connection_not_a_bare_tcp_handshake(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression guard for Defect 5: a draining cockroach node keeps its TCP listener open
+    (so a bare `_wait_for_port` recheck would wrongly see it as alive) but rejects new SQL
+    sessions — `diagnose` must re-check liveness via `_probe_connection_alive` (a real
+    `psycopg.connect` + query), not `_wait_for_port`."""
+    handle = _make_handle(proc=_FakeProcess(1), log_path=None)
+    monkeypatch.setattr(
+        conftest,
+        "_wait_for_port",
+        lambda *a, **k: None,  # would report "alive" if diagnose still used this
+    )
+    monkeypatch.setattr(conftest, "_probe_connection_alive", lambda *a, **k: False)
+
+    with pytest.raises(pytest.fail.Exception) as exc_info:
+        handle.diagnose(_fake_error("server is not accepting clients, try another node"))
+
+    assert "harness failure, not an application failure" in str(exc_info.value)
+
+
 def test_diagnose_caches_the_diagnostic_so_later_calls_never_re_probe(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     handle = _make_handle(proc=_FakeProcess(1), log_path=None)
     probe_calls = 0
 
-    def _dead_once(*args: object, **kwargs: object) -> None:
+    def _dead_once(*args: object, **kwargs: object) -> bool:
         nonlocal probe_calls
         probe_calls += 1
-        raise TimeoutError("nope")
+        return False
 
-    monkeypatch.setattr(conftest, "_wait_for_port", _dead_once)
+    monkeypatch.setattr(conftest, "_probe_connection_alive", _dead_once)
 
     with pytest.raises(pytest.fail.Exception):
         handle.diagnose(_fake_error("boom 1"))
@@ -206,4 +258,4 @@ def test_build_diagnostic_reports_still_running_when_the_process_never_exited() 
 
     message = handle._build_diagnostic(_fake_error("boom"))
 
-    assert "still running but the port stopped answering" in message
+    assert "still running but is no longer accepting SQL connections" in message

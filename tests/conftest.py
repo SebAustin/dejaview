@@ -22,6 +22,14 @@ bounded liveness re-check to rule out a one-off blip, then — if the cluster is
 raises a single clear diagnostic (address, process exit status, a tail of the cockroach process's
 own captured output) and caches it so every later DB-backed test in the session fails fast with
 that same message instead of re-deriving its own confusing low-level traceback.
+
+The liveness re-check itself is a real `psycopg.connect` + `SELECT 1`, not a bare TCP handshake.
+A cockroach node that's draining (killed but still tearing down) keeps its listening socket open
+and answers new TCP connections right up until the process actually exits — it just rejects the
+session at the SQL layer with `server is not accepting clients, try another node`. A TCP-only
+recheck would see that open socket, conclude "still alive", and re-raise the original error
+unchanged instead of caching the diagnostic — leaving most of the drain window's failures as raw,
+individually-confusing tracebacks instead of the one clear message this fixture exists to produce.
 """
 
 from __future__ import annotations
@@ -73,6 +81,32 @@ def _wait_for_port(host: str, port: int, timeout: float) -> None:
                 return
         time.sleep(0.2)
     raise TimeoutError(f"cockroach did not open {host}:{port} within {timeout}s")
+
+
+def _probe_connection_alive(dsn: str, timeout: float) -> bool:
+    """Bounded, real SQL round-trip used by `_ClusterHandle.diagnose`'s liveness re-check.
+
+    Deliberately does *not* use a bare TCP connect (`_wait_for_port`): a draining cockroach
+    node keeps its listening socket open — and will happily complete a TCP handshake — right
+    up until the process exits, while rejecting every new SQL session with `server is not
+    accepting clients, try another node`. Only an actual `psycopg.connect` + query surfaces
+    that. `connect_timeout` bounds the connection attempt; `statement_timeout` (set via
+    `options`) bounds the query itself, so a node that accepts the TCP/SQL handshake but then
+    hangs can't turn this bounded re-check into an unbounded one.
+    """
+    connect_timeout_seconds = max(2, round(timeout))
+    statement_timeout_ms = max(1, round(timeout * 1000))
+    try:
+        with psycopg.connect(
+            dsn,
+            connect_timeout=connect_timeout_seconds,
+            options=f"-c statement_timeout={statement_timeout_ms}",
+            autocommit=True,
+        ) as conn:
+            conn.execute("SELECT 1").fetchone()
+        return True
+    except psycopg.Error:
+        return False
 
 
 def _find_free_port() -> int:
@@ -188,21 +222,20 @@ class _ClusterHandle:
     def diagnose(self, cause: BaseException) -> NoReturn:
         """Handle a connection failure: confirm death (once) and raise accordingly.
 
-        Runs one bounded liveness re-check. If the port still answers, this looks like a
-        one-off blip rather than a dead cluster — re-raise `cause` unmodified and don't cache
-        anything (caching a transient error as "the cluster is dead" would make the suite
-        flaky in the other direction). If the port is genuinely unreachable, build and cache
-        one clear diagnostic and fail with it; every later call in the session short-circuits
-        via `fail_if_confirmed_dead` before even attempting to connect.
+        Runs one bounded liveness re-check — a real `psycopg.connect` + `SELECT 1` against
+        `self.dsn`, not a bare TCP handshake (see `_probe_connection_alive`), so a draining
+        node that still accepts TCP connections but rejects SQL sessions is correctly
+        classified as dead rather than "still fine". If the re-check succeeds, this looks
+        like a one-off blip rather than a dead cluster — re-raise `cause` unmodified and don't
+        cache anything (caching a transient error as "the cluster is dead" would make the
+        suite flaky in the other direction). If the re-check fails, build and cache one clear
+        diagnostic and fail with it; every later call in the session short-circuits via
+        `fail_if_confirmed_dead` before even attempting to connect.
         """
         if self._dead_reason is not None:
             pytest.fail(self._dead_reason, pytrace=False)
 
-        try:
-            _wait_for_port(self.host, self.port, LIVENESS_RECHECK_TIMEOUT_SECONDS)
-        except TimeoutError:
-            pass
-        else:
+        if _probe_connection_alive(self.dsn, LIVENESS_RECHECK_TIMEOUT_SECONDS):
             raise cause
 
         self._dead_reason = self._build_diagnostic(cause)
@@ -218,7 +251,8 @@ class _ClusterHandle:
             process_status = (
                 f"cockroach process exited with code {exit_code}"
                 if exit_code is not None
-                else "cockroach process is still running but the port stopped answering"
+                else "cockroach process is still running but is no longer accepting SQL "
+                "connections (e.g. draining, or otherwise refusing new sessions)"
             )
         return (
             f"the test CockroachDB at {self.host}:{self.port} stopped responding mid-session "
