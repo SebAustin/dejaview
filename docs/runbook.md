@@ -85,7 +85,7 @@ cd web && npm test    # dashboard unit/component tests — wired into CI's `web`
 
 `.github/workflows/ci.yml` also runs (matching what `make ci` covers locally, plus the web
 side): a `web` job (`tsc -b --noEmit`, `oxlint`, `vitest`, `npm run build`), a `security` job
-(`pip-audit` + `npm audit --omit=dev`), and a `secrets` job (`gitleaks`, full git history).
+(`pip-audit` + `npm audit --omit=dev`), and a `secrets` job (`gitleaks`, pinned version, scanning the push/PR commit range).
 
 ### 1.7 Memory-vs-no-memory baseline comparison
 

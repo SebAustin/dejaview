@@ -218,11 +218,14 @@ it only ran if a human typed `npm run test:e2e`):
   `connection-pill` ("Live · polling every 4s") overflows by ~55px on **both** routes. Recorded
   rather than papered over — an earlier revision of this document claimed a verified 375px floor
   based on measuring only the detail page, while the board had 444px of overflow at that width.
-- **Fixed:** the FilterBar `<select multiple>` boxes used to slice their last visible option
-  (`clientHeight` 52px against an 18px option row). This was originally recorded here as
-  occurring "between 375px and 1024px" — wrong: it was width-*independent* and visible at the
-  1440px demo target. The listbox now sizes to an exact multiple of one option row, verified
-  clean at 375/768/1024/1440/1920px.
+- **Fixed:** the FilterBar `<select multiple>` boxes clipped the option past the last visible
+  row. The first fix attempt still left a 2px sliver, because its height formula depended on a
+  `line-height` that Chromium ignores on `<option>` inside a native multi-select listbox. The
+  select now sets no explicit height at all and relies on the browser's native `size`
+  auto-sizing — measured `clientHeight == 2 x optionHeight`, **0px sliver**, at
+  375/768/1024/1440/1920px, and asserted in `web/e2e/board-responsive.spec.ts` so it stays
+  that way. This note originally described the bug as occurring only "between 375px and
+  1024px"; it was width-independent and visible at the 1440px demo target.
 
 ### 2.1 App shell (all routes)
 
