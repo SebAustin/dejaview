@@ -191,11 +191,32 @@ functional, accessible support — not a bespoke experience — per the breakpoi
 | `--bp-md` | 768px | Tablet — timeline/memories stack, sticky action bar remains |
 | `--bp-lg` | 1024px | Board gains fixed-width status column; detail still stacked |
 | `--bp-xl` | 1440px | **Primary demo target.** Detail becomes 2-pane (main + sticky rail) |
-
 | `--bp-2xl` | 1920px | Content max-width caps at 1600px, centered, generous margins |
 
 Container: `max-width: 1600px; margin-inline: auto; padding-inline: var(--space-8)` at
 `≥xl`, dropping to `--space-6` at `md`–`lg`, `--space-4` below.
+
+#### Verified responsive behavior
+
+Measured in Chromium against a production `VITE_MOCK=1` build (`web/e2e/board-responsive.spec.ts`
+now asserts this, so it can't silently regress again):
+
+| Route | 320px | 375px | 768px | 1024px | 1440px |
+|---|---|---|---|---|---|
+| `/` (board) | 55px overflow | **clean** | **clean** | clean | clean |
+| `/incidents/{id}` | 55px overflow | **clean** | **clean** | clean | clean |
+
+- **Below `--bp-lg` (1024px) the board reflows to one card per incident** — a CSS Grid reflow of
+  the *same* `<table>` markup, not a div-grid, so screen-reader row/column semantics are
+  preserved (§2.2). Explicit `role="table"/"rowgroup"/"row"/"columnheader"/"cell"` are set
+  because browsers derive implicit table roles from the *used* `display` value, which the reflow
+  changes. Verified: the ARIA snapshot at 375px is identical to 1440px.
+- **Known, deliberately unfixed at 320px** (below the declared floor): the shared `TopBar`'s
+  `connection-pill` ("Live · polling every 4s") overflows by ~55px on **both** routes. Recorded
+  rather than papered over — an earlier revision of this document claimed a verified 375px floor
+  based on measuring only the detail page, while the board had 444px of overflow at that width.
+- **Known cosmetic gap:** the FilterBar severity/state multi-selects render cramped (overlapping
+  option text) between 375px and 1024px. Functional, not fixed, not measured by the overflow gate.
 
 ### 2.1 App shell (all routes)
 
