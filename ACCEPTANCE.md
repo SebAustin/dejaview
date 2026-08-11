@@ -10,15 +10,17 @@ by the orchestrator (not just taken on a subagent's word) as of this writing.
 |---|---|
 | Plan loop | **PASS**, 94/100, 2 iterations ([PLAN.md](PLAN.md) revision log) |
 | Build & verify loop | **SOLID**, 97/100 (initial build) — but see the two later FIX rounds below; that verdict did not hold up |
-| Review & enhance pass | 3 verifier rounds: **FIX 67/100** → **FIX 81/100** → *(re-verification pending)*. The 97/100 SOLID was later shown to contain a demo-blocking bug and, in a subsequent round, an unclosed CRITICAL whose fix had been asserted but not implemented. Both were caught only by re-verification and live testing. |
+| Review & enhance pass | 4 verifier rounds: **FIX 67/100** → **FIX 81/100** → **FIX 85/100** → **FIX 83/100**. The initial 97/100 SOLID was later shown to contain a demo-blocking bug, and a subsequent round found an unclosed CRITICAL whose fix had been asserted in docs but never implemented. Round 4 dipped because it found a *worse* instance of an already-"fixed" responsive defect (the board, not just the action bar) plus four documentation errors made by the orchestrator itself. Every one of these was caught by re-verification or live browser testing — none by the passing test suite. |
 | Security audit (STRIDE) | 0 Critical, 0 open High in code; 1 High deploy-gated (F2, [SECURITY.md](SECURITY.md)) |
 | Robustness review (2nd pass) | 1 Critical + 4 High + 4 Medium + 1 Low — **all found and fixed** ([SECURITY.md §8](SECURITY.md)) |
 | CockroachDB expert review | 6 findings (0 Critical/High), 3 applied ([docs/COCKROACHDB_REVIEW.md](docs/COCKROACHDB_REVIEW.md)) |
 | Deployment | **Prepared, not executed** — gated on user go-ahead + pending cloud access |
 | Docs | Complete (README, ARCHITECTURE, ADRs, DEVPOST, VIDEO_SCRIPT, runbook, API reference, SECURITY) |
 
-26 commits on `main`, plus 33 on the `enhance/review-pass` branch (59 total at HEAD, measured at `06c9c91`). No remote
-configured yet (local-only repo).
+At commit `06c9c91`: **26** on `main`, **32** on the `enhance/review-pass` branch, **58** total
+(`git rev-list --count main` / `main..06c9c91` / `06c9c91`). The branch has advanced since; the
+earlier figures published here were wrong at their own stamped commit for three consecutive
+rounds, so re-derive rather than trusting this line. No remote configured yet (local-only repo).
 
 ## Success criteria (REQUIREMENTS.md)
 
@@ -114,7 +116,7 @@ pip-audit: No known vulnerabilities found
 
 $ cd web && npm ci && npx tsc -b --noEmit && npm run lint && npm run test && npm run build && npm audit --omit=dev
 tsc: clean | oxlint: 0 errors (2 fast-refresh warnings, non-blocking) | vitest: 119 passed (13 files)
-build: 87.48kB gz JS / 27.11kB gz CSS | npm audit --omit=dev: found 0 vulnerabilities
+build: 87.78kB gz JS / 27.23kB gz CSS | npm audit --omit=dev: found 0 vulnerabilities
 
 $ make demo-local   (against a real local CockroachDB, run twice on separate clusters)
 similarity: 0.9683 / 0.97, recall_latency_ms: 3.089 / 3.259, final state: awaiting_human
