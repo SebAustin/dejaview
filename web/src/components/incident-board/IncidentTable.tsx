@@ -15,8 +15,8 @@ function SkeletonRows({ count }: { count: number }) {
   return (
     <>
       {Array.from({ length: count }, (_, i) => (
-        <tr className="incident-table__skeleton-row" key={i}>
-          <td colSpan={COLUMN_HEADERS.length}>
+        <tr className="incident-table__skeleton-row" role="row" key={i}>
+          <td role="cell" colSpan={COLUMN_HEADERS.length}>
             <Skeleton height="2.25rem" />
           </td>
         </tr>
@@ -27,33 +27,45 @@ function SkeletonRows({ count }: { count: number }) {
 
 export function IncidentTableLoading() {
   return (
-    <table className="incident-table" aria-busy="true">
+    <table className="incident-table" role="table" aria-busy="true">
       <caption className="visually-hidden">Incidents (loading)</caption>
-      <tbody>
+      <tbody role="rowgroup">
         <SkeletonRows count={4} />
       </tbody>
     </table>
   );
 }
 
+/** Below `--bp-lg` (1024px, docs/UX-SPEC.md §2 — "Board gains fixed-width status column" only
+ * from `--bp-lg` up) `incident-board.css` visually reflows each `<tr>` into a stacked card via
+ * CSS Grid instead of side-by-side table columns — Defect 1 (solution-verifier): the unmodified
+ * table forced ~819px of intrinsic column width into a 320-768px viewport, pushing every row's
+ * title and timestamp fully off-screen.
+ *
+ * The markup underneath stays a real `<table>` (UX-SPEC §2.2 requires it for row/column
+ * screen-reader semantics over a `<div>` card grid) at every breakpoint. Browsers compute
+ * implicit table/row/cell ARIA roles from the *used* CSS `display` value — once `display`
+ * stops being a table-related value below `--bp-lg`, that implicit mapping is lost. `role`,
+ * `role="rowgroup"`, `role="row"`, `role="cell"` below make the table semantics explicit and
+ * therefore independent of which CSS layout is currently rendering it. */
 export function IncidentTable({ active, closed, newArrivalIds }: IncidentTableProps) {
   const [closedExpanded, setClosedExpanded] = useState(false);
 
   return (
-    <table className="incident-table">
+    <table className="incident-table" role="table">
       <caption className="visually-hidden">Incidents</caption>
-      <thead>
-        <tr>
+      <thead role="rowgroup">
+        <tr role="row">
           {COLUMN_HEADERS.map((header) => (
-            <th key={header} scope="col" className="visually-hidden">
+            <th key={header} scope="col" role="columnheader" className="visually-hidden">
               {header}
             </th>
           ))}
         </tr>
       </thead>
-      <tbody>
-        <tr>
-          <td colSpan={COLUMN_HEADERS.length} className="board__group-label">
+      <tbody role="rowgroup">
+        <tr role="row">
+          <td role="cell" colSpan={COLUMN_HEADERS.length} className="board__group-label">
             Active ({active.length})
           </td>
         </tr>
@@ -62,9 +74,9 @@ export function IncidentTable({ active, closed, newArrivalIds }: IncidentTablePr
         ))}
       </tbody>
       {closed.length > 0 && (
-        <tbody>
-          <tr>
-            <td colSpan={COLUMN_HEADERS.length}>
+        <tbody role="rowgroup">
+          <tr role="row">
+            <td role="cell" colSpan={COLUMN_HEADERS.length}>
               <button
                 type="button"
                 className="board__group-toggle"

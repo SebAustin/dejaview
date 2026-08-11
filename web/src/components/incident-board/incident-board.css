@@ -140,6 +140,12 @@
 }
 
 .incident-row__title {
+  /* `display: block` isn't decorative here — `max-width`/`text-overflow` don't apply to
+     non-replaced inline elements (a bare `<span>`) per CSS2.1 §10.4, so without it neither the
+     42ch clamp below nor the mobile `max-width: 100%` override (incident-board.css, `--bp-lg`
+     media query) actually constrains the title's rendered width; it was silently a no-op and
+     only escaped notice because the mock titles happened to be short enough not to show it. */
+  display: block;
   font-size: var(--text-sm);
   color: var(--color-text-secondary);
   overflow: hidden;
@@ -185,4 +191,107 @@
 
 .incident-table__skeleton-row > td {
   padding: var(--space-4);
+}
+
+/* Defect 1 (solution-verifier): below `--bp-lg` (1024px — the width at which UX-SPEC §2 says
+   the board "gains [a] fixed-width status column", implying the side-by-side table treatment is
+   an `--bp-lg`-and-up affordance, not a floor-to-ceiling one) the unmodified table forced
+   ~819px of intrinsic column width into viewports as narrow as 320px: title/summary and
+   timestamp columns landed entirely off-screen, and at 768px the timestamp column was squeezed
+   until it visually clipped. A data table is the wrong primitive at phone width (UX-SPEC's own
+   `--bp-sm` row calls for "single column, no split panes"), so every `<tr>`/`<td>` below
+   `--bp-lg` is reflowed via CSS Grid into a stacked card — one incident per card, three lines
+   (severity + service + state / title / timestamp) — while the underlying markup stays a real
+   `<table>` throughout (see the `role="table"`/`role="row"`/`role="cell"` attributes added
+   alongside this fix in IncidentTable.tsx/IncidentRow.tsx, which keep the row/column screen
+   reader semantics UX-SPEC §2.2 requires independent of the CSS `display` swap below). */
+@media (max-width: 1023px) {
+  .incident-table,
+  .incident-table thead,
+  .incident-table tbody {
+    display: block;
+    width: 100%;
+  }
+
+  .incident-table tbody {
+    display: flex;
+    flex-direction: column;
+    gap: var(--space-2);
+  }
+
+  .incident-table tbody + tbody {
+    margin-top: var(--space-2);
+  }
+
+  .incident-table tr {
+    display: block;
+  }
+
+  /* `<td>` is deliberately left un-styled here: once its parent `<tr>` is no longer
+     `display: table-row` (immediately above), the CSS table "fixup" rules blockify a stray
+     `table-cell` box to `block` automatically — and where a `<td>` already carries its own
+     explicit `display` (`.board__group-label` below is `flex`; `.incident-row > td` becomes a
+     grid item via its parent's `display: grid`), that explicit value wins outright. An
+     `.incident-table td { display: block }` rule here would out-specificity and break
+     `.board__group-label`'s flex layout for the "Active (n)"/"Recently closed" row, so it's
+     intentionally omitted rather than added and then fought with `!important`. */
+
+  .incident-table .incident-row {
+    display: grid;
+    grid-template-columns: auto 1fr auto;
+    grid-template-areas:
+      "severity service state"
+      "title    title    title"
+      "time     time     time";
+    align-items: center;
+    column-gap: var(--space-3);
+    row-gap: var(--space-1);
+    padding: var(--space-3) var(--space-4);
+  }
+
+  .incident-table .incident-row > td {
+    padding: 0;
+    border: none;
+    border-radius: 0;
+  }
+
+  .incident-table .incident-row > td:nth-child(1) {
+    grid-area: severity;
+  }
+
+  .incident-table .incident-row > td:nth-child(2) {
+    grid-area: service;
+    min-width: 0;
+  }
+
+  .incident-table .incident-row > td:nth-child(3) {
+    grid-area: state;
+    justify-self: end;
+  }
+
+  .incident-table .incident-row > td:nth-child(4) {
+    grid-area: title;
+    min-width: 0;
+  }
+
+  .incident-table .incident-row > td:nth-child(5) {
+    grid-area: time;
+    justify-self: end;
+  }
+
+  /* The service link's mono text needs its own ellipsis truncation once it's a fixed-width
+     grid cell rather than a table column the browser can grow to fit the content. */
+  .incident-row__service {
+    display: block;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* The title's fixed 42ch clamp (tuned for the wide-table column) no longer applies once the
+     title occupies its own full-width grid row — let it ellipsis against the card's actual
+     width instead of a magic character count. */
+  .incident-row__title {
+    max-width: 100%;
+  }
 }

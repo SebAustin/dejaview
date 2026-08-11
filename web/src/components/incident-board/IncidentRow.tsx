@@ -41,24 +41,25 @@ export function IncidentRow({ incident, isNewArrival = false }: IncidentRowProps
   return (
     <tr
       className={`incident-row${isNewArrival ? " incident-row--new-arrival" : ""}`}
+      role="row"
       onClick={handleRowClick}
     >
-      <td>
+      <td role="cell">
         <SeverityDot severity={incident.severity} />
       </td>
-      <td>
+      <td role="cell">
         <Link className="incident-row__link incident-row__service" to={href}>
           {incident.service}
           <span className="visually-hidden"> — open incident: {incident.title}</span>
         </Link>
       </td>
-      <td>
+      <td role="cell">
         <StateBadge state={incident.state} />
       </td>
-      <td>
+      <td role="cell">
         <span className="incident-row__title">{incident.title}</span>
       </td>
-      <td>
+      <td role="cell">
         <time className="incident-row__time" dateTime={incident.created_at} title={absoluteTime(incident.created_at)}>
           {relativeTime(incident.created_at)}
         </time>

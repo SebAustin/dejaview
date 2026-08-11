@@ -25,7 +25,14 @@ function readNumber(payload: Record<string, unknown>, key: string): number | nul
  * in the accessibility tree: `--color-text-tertiary` (5.3:1 on canvas, tokens.css) rather than
  * `--color-text-disabled` (2.73:1, reserved for genuinely decorative/disabled content), and no
  * `aria-hidden`. The glyph node, by contrast, is purely redundant with the (also present)
- * event-type content below it, so it stays `aria-hidden`. */
+ * event-type content below it, so it stays `aria-hidden`.
+ *
+ * The seq number's accessible label was previously `aria-label="Event {n}"` on a bare `<span>`
+ * — ARIA prohibits `aria-label` on the default `role=generic` a plain `<span>` gets, so Chromium
+ * silently drops it (a11y tree read "01", not "Event 1"; solution-verifier Defect 6). Fixed by
+ * putting the label in an actual text node instead of an ignored attribute: a visually-hidden
+ * "Event " prefix precedes the visible zero-padded number, so the accessible name is built from
+ * real content rather than a role that can't carry `aria-label`. */
 export function TimelineEvent({ event }: TimelineEventProps) {
   const variant = eventTypeToVariant(event.event_type);
   const isError = event.payload.error === true;
@@ -36,7 +43,8 @@ export function TimelineEvent({ event }: TimelineEventProps) {
       <span className="timeline-event__node" style={{ color }} aria-hidden="true">
         {VARIANT_GLYPH[variant]}
       </span>
-      <span className="timeline-event__seq" aria-label={`Event ${event.seq}`}>
+      <span className="timeline-event__seq">
+        <span className="visually-hidden">Event </span>
         {String(event.seq).padStart(2, "0")}
       </span>
       <div className="timeline-event__content">
