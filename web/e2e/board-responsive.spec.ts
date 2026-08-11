@@ -33,9 +33,10 @@ test.describe("Defect 1 — board horizontal overflow at the declared breakpoint
           type: "below-floor-measurement",
           description: `320px: scrollWidth=${scrollWidth} clientWidth=${clientWidth} overflow=${belowFloorOverflow}`,
         });
-        // eslint-disable-next-line no-console -- intentional: below-floor measurement must be
-        // visible in CI output even though it isn't asserted (320px is below the declared
-        // --bp-sm=375px support floor, UX-SPEC §2.0 — "nice to have, not required").
+        // Intentional: below-floor measurement must be visible in CI output even though it
+        // isn't asserted (320px is below the declared --bp-sm=375px support floor, UX-SPEC
+        // §2.0 — "nice to have, not required"). No eslint-disable needed: this is an
+        // oxlint-only repo and `no-console` is not among the enabled rules (.oxlintrc.json).
         console.log(`[below-floor, not asserted] 320px: scrollWidth=${scrollWidth} clientWidth=${clientWidth} overflow=${belowFloorOverflow}`);
         return;
       }
@@ -58,9 +59,10 @@ test.describe("Defect 1 — board horizontal overflow at the declared breakpoint
           type: "below-floor-measurement",
           description: `320px: scrollWidth=${scrollWidth} clientWidth=${clientWidth} overflow=${belowFloorOverflow}`,
         });
-        // eslint-disable-next-line no-console -- intentional: below-floor measurement must be
-        // visible in CI output even though it isn't asserted (320px is below the declared
-        // --bp-sm=375px support floor, UX-SPEC §2.0 — "nice to have, not required").
+        // Intentional: below-floor measurement must be visible in CI output even though it
+        // isn't asserted (320px is below the declared --bp-sm=375px support floor, UX-SPEC
+        // §2.0 — "nice to have, not required"). No eslint-disable needed: this is an
+        // oxlint-only repo and `no-console` is not among the enabled rules (.oxlintrc.json).
         console.log(`[below-floor, not asserted] 320px: scrollWidth=${scrollWidth} clientWidth=${clientWidth} overflow=${belowFloorOverflow}`);
         return;
       }

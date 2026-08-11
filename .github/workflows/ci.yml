@@ -103,6 +103,42 @@ jobs:
       - run: npm run build
         working-directory: web
 
+  e2e:
+    name: e2e (playwright, responsive/a11y regression gate)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+        working-directory: web
+      # Separate job (not folded into `web` above) so the slow, network-dependent browser
+      # install can't block the fast tsc/oxlint/vitest/build signal, and so it runs in
+      # parallel with `web` rather than serializing onto it. Cache the ~150MB Chromium
+      # download keyed on the lockfile hash + pinned @playwright/test version, so unchanged
+      # dependency runs skip the download entirely.
+      - name: Cache Playwright browser binaries
+        id: playwright-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-chromium-${{ runner.os }}-${{ hashFiles('web/package-lock.json') }}
+      # `--with-deps` installs the OS-level shared libraries Chromium needs on the runner
+      # image; harmless/fast to re-run even when the browser binary itself is cache-hit.
+      - run: npx playwright install --with-deps chromium
+        working-directory: web
+      # web/e2e/board-responsive.spec.ts (UX-SPEC §2.0 known-gap notes): real-Chromium
+      # regression coverage for the board's responsive reflow and the timeline seq-number
+      # a11y fix. Runs against a `VITE_MOCK=1` production build (playwright.config.ts
+      # webServer), so what's asserted here matches what a judge/user would see, not a dev
+      # server. Without this job these 14 assertions only ran when a human typed
+      # `npm run test:e2e` locally — they did not gate merges.
+      - run: npm run test:e2e
+        working-directory: web
+
   integration:
     name: integration tests + coverage gate (local CockroachDB)
     runs-on: ubuntu-latest

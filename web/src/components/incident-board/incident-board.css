@@ -47,6 +47,27 @@
   min-height: var(--target-min);
 }
 
+/* `<select multiple>` renders as a native scrollable listbox where the block padding above
+   is folded into `clientHeight` once for the whole scrollable list, not once per visible
+   row. That desyncs `clientHeight` from the space actually available to draw `size="2"`
+   rows: measured 52px client height with an 18px option row -> only 44px of drawable row
+   space (2.44 rows), so the second row's bottom ~8px was sliced off at every viewport width
+   (width-independent — a rendering-model bug, not a breakpoint bug). Moving the vertical
+   padding onto each `<option>` (where the browser *does* fold it into every row's own box)
+   and giving the box an explicit border-box height that is an exact multiple of one row
+   makes two full rows render with no clipping. Verified in Chromium at
+   375/768/1024/1440/1920px. */
+.filter-bar__select[multiple] {
+  padding-block: 0;
+  height: calc(2 * (var(--space-1) * 2 + 1.125rem) + 2px);
+  box-sizing: border-box;
+}
+
+.filter-bar__select[multiple] option {
+  padding-block: var(--space-1);
+  line-height: 1.125rem;
+}
+
 .board__group-label {
   display: flex;
   align-items: center;
