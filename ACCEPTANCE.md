@@ -17,11 +17,11 @@ by the orchestrator (not just taken on a subagent's word) as of this writing.
 | Deployment | **Prepared, not executed** — gated on user go-ahead + pending cloud access |
 | Docs | Complete (README, ARCHITECTURE, ADRs, DEVPOST, VIDEO_SCRIPT, runbook, API reference, SECURITY) |
 
-At commit `8b21e02` (HEAD when this was written): **26** on `main`, **39** on the
-`enhance/review-pass` branch, **65** total — `git rev-list --count main` / `main..8b21e02` /
-`8b21e02`. Earlier revisions of this line were wrong at their own stamped commit for three
-consecutive rounds, so re-derive rather than trusting it once the branch moves. No remote
-configured yet (local-only repo).
+At commit `fffc862`: **26** on `main`, **47** on the `enhance/review-pass` branch, **73**
+total — `git rev-list --count main` / `main..fffc862` / `fffc862`. Earlier revisions of this
+line were wrong at their own stamped commit for four consecutive rounds (each time because it
+was measured before later commits landed), so re-derive rather than trusting it once the branch
+moves. No remote configured yet (local-only repo).
 
 ## Success criteria (REQUIREMENTS.md)
 
@@ -103,7 +103,7 @@ user-gated). SC-7 is unobservable without a git remote (all 7 jobs verified loca
 ## Build log (headline commands, all independently re-run by the orchestrator)
 
 > **Point-in-time measurements, not perpetually-current facts — all measured at commit
-> `8b21e02`.** Every number below, and every test/coverage/commit count elsewhere in this
+> `fffc862`.** Every number below, and every test/coverage/commit count elsewhere in this
 > document, comes from that commit. These drifted silently across four consecutive verifier
 > rounds because they were written as if always true, and a previous attempt to fix that added
 > this warning while pointing at a stamp that didn't exist. Treat any figure here as stale until
@@ -111,7 +111,7 @@ user-gated). SC-7 is unobservable without a git remote (all 7 jobs verified loca
 
 ```
 $ git rev-parse --short HEAD
-8b21e02          # 26 on main + 39 on enhance/review-pass = 65 total
+fffc862          # 26 on main + 47 on enhance/review-pass = 73 total
 
 $ make ci
 348 passed, 89.60% coverage (gate 80%)
