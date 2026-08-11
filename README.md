@@ -216,8 +216,10 @@ together, an 80% gate on `memory/` + `agent/` + `api/`), and `pip-audit`. See th
 coverage percentage.
 
 `.github/workflows/ci.yml` also runs a `web` job (`npm ci`, `npx tsc -b --noEmit`,
-`npm run lint` (oxlint), `npm run test` (vitest, 119 tests / 13 files), `npm run build`) and a
-`secrets` job (`gitleaks`, pinned to a specific commit SHA, scanning full git history) —
+`npm run lint` (oxlint), `npm run test` (vitest, 119 tests / 13 files), `npm run build`), an
+`e2e` job (`npm run test:e2e` — 14 Playwright tests in real Chromium that gate the responsive
+breakpoints and a11y regressions, with the browser binary cached on the lockfile hash), and a
+`secrets` job (`gitleaks`, pinned to a specific commit SHA, scanning the push/PR commit range) —
 closing SECURITY.md F5. The `security` job also runs `npm audit --omit=dev` in `web/`
 alongside `pip-audit`. That gate caught a real finding while it was being wired in —
 `react-router`/`react-router-dom` < 7.18.2 had a HIGH-severity advisory
