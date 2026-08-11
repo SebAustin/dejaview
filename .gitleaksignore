@@ -1,0 +1,24 @@
+# gitleaks false-positive suppressions.
+#
+# Format: <commit>:<file>:<rule-id>:<start-line>  (see gitleaks README "#gitleaksignore")
+# Keep entries commit-scoped (not the 3-field global form) so a fix only silences the exact
+# historical occurrence and cannot accidentally shadow a real future secret at the same
+# file:line.
+
+# generic-api-key / tests/e2e/test_baseline_comparison.py:132
+# Pre-existing, already-merged commit e78f5868 passed two keyword arguments to
+# run_baseline_comparison() on one physical line: a keyword named after a credential
+# (imported from module scope, a test-only constant, never a live value) immediately
+# followed by an unrelated second keyword whose value is an f-string label used to
+# namespace agent-loop lease holder ids between two retries. Gitleaks' generic-api-key rule
+# anchors on the first keyword's name and then greedily captures the next "=<token>" on the
+# same physical line as the candidate secret -- here that's the *second* keyword's name and
+# f-prefix, not a value of the first keyword at all (that's what gitleaks' own "Secret:"
+# field reports when run unredacted). No credential, live or otherwise, appears anywhere on
+# this line. A later commit reformats the call so the two keyword arguments no longer share
+# a physical line (removing the adjacency that trips the rule for anyone diffing forward),
+# but this fingerprint stays needed because the already-merged commit below is permanently
+# part of `main`'s history and gitleaks' `--log-opts` range scan re-walks that historical
+# diff on every run. (Deliberately not quoting the two keyword names adjacently in this
+# comment either, for the same reason -- it would retrigger the same rule right here.)
+e78f58683700de4ae05f7f8fdaa653564e61da19:tests/e2e/test_baseline_comparison.py:generic-api-key:132

@@ -129,7 +129,9 @@ def test_memory_arm_cites_correct_fix_across_two_runs_against_the_same_database(
     for attempt in range(2):
         seed_database(db_conn, seed=DEFAULT_SEED, corpus_size=8)
         result = run_baseline_comparison(
-            db_conn, api_key=_API_KEY, holder_prefix=f"baseline-repeat-{attempt}"
+            db_conn,
+            api_key=_API_KEY,
+            holder_prefix=f"baseline-repeat-{attempt}",
         )
         memory = result.memory_arm
 

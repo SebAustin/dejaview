@@ -10,6 +10,13 @@ env:
   UV_VERSION: "0.11.18"
   COCKROACH_VERSION: "v26.2.3"
   NODE_VERSION: "22"
+  # Pinned so the `secrets` job's actual scanner binary is reproducible rather than
+  # silently tracking gitleaks-action@v3.0.0's internal default (which happens to also be
+  # 8.24.3 today, but is not pinned inside the action and can change on a future release of
+  # the action without bumping the SHA below). Bump deliberately, re-run gitleaks locally at
+  # the new version against `main^..HEAD` first, and update `.gitleaksignore` if findings
+  # shift.
+  GITLEAKS_VERSION: "8.24.3"
 
 jobs:
   lint:
@@ -73,7 +80,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0 # gitleaks scans full git history, not just the working tree
+          # `gitleaks-action@v3` does NOT scan full history: for push/PR events it scopes
+          # the scan to just this event's commit range via
+          # `--log-opts="--no-merges --first-parent <base>^..<head>"`, which is the range
+          # this job actually diffs. `fetch-depth: 0` exists so that range is resolvable at
+          # all — `actions/checkout`'s default shallow clone (depth 1) only has the tip
+          # commit, so `git log <base>^..<head>` would fail to find `<base>` locally.
+          fetch-depth: 0
       # Pinned to the v3.0.0 tag's commit SHA (not a floating `@v3`) per this change's
       # "pin to a specific version" requirement — supply-chain hygiene for a third-party
       # Action. Free for personal-account repos (no GITLEAKS_LICENSE needed); would need one
@@ -81,6 +94,7 @@ jobs:
       - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_VERSION: ${{ env.GITLEAKS_VERSION }}
 
   web:
     name: web (tsc, oxlint, vitest, build)
@@ -131,11 +145,11 @@ jobs:
       - run: npx playwright install --with-deps chromium
         working-directory: web
       # web/e2e/board-responsive.spec.ts (UX-SPEC §2.0 known-gap notes): real-Chromium
-      # regression coverage for the board's responsive reflow and the timeline seq-number
-      # a11y fix. Runs against a `VITE_MOCK=1` production build (playwright.config.ts
-      # webServer), so what's asserted here matches what a judge/user would see, not a dev
-      # server. Without this job these 14 assertions only ran when a human typed
-      # `npm run test:e2e` locally — they did not gate merges.
+      # regression coverage for the board's responsive reflow, the FilterBar multi-select
+      # row-clipping fix, and the timeline seq-number a11y fix. Runs against a `VITE_MOCK=1`
+      # production build (playwright.config.ts webServer), so what's asserted here matches
+      # what a judge/user would see, not a dev server. Without this job these 18 assertions
+      # only ran when a human typed `npm run test:e2e` locally — they did not gate merges.
       - run: npm run test:e2e
         working-directory: web
 
