@@ -132,7 +132,8 @@ def main() -> int:
 
     print("[4/4] Demo scenario complete:")
     print(f"      incident B:                    {result.incident_b_id}")
-    print(f"      cited precedent (incident A):  {result.top_match_id}")
+    print(f"      cited precedent (incident A):  {result.incident_a_id}")
+    print(f"      via recalled memory:           {result.top_match_id}")
     print(f"      similarity:                    {result.top_match_similarity:.4f}")
     print(f"      final incident state:          {result.final_incident_state}")
     print()

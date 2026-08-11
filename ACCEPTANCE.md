@@ -10,7 +10,7 @@ by the orchestrator (not just taken on a subagent's word) as of this writing.
 |---|---|
 | Plan loop | **PASS**, 94/100, 2 iterations ([PLAN.md](PLAN.md) revision log) |
 | Build & verify loop | **SOLID**, 97/100 (initial build) — but see the two later FIX rounds below; that verdict did not hold up |
-| Review & enhance pass | 5 verifier rounds: **FIX 67** → **FIX 81** → **FIX 85** → **FIX 83** → **FIX 89**. The initial 97/100 SOLID was later shown to contain a demo-blocking bug, and a later round found an unclosed CRITICAL whose fix had been asserted in docs but never implemented. Round 4 *dipped* because it found a worse instance of an already-"fixed" responsive defect (the board, not just the action bar) plus four documentation errors made by the orchestrator itself. By round 5 no functional or security defect remained; the residue was gate coverage and doc accuracy. **Every one of these was caught by re-verification or live browser testing — none by the passing test suite.** |
+| Review & enhance pass | 7 verifier rounds: **67** → **81** → **85** → **83** → **89** → **83** → **87**. The initial 97/100 SOLID was later shown to contain a demo-blocking bug, and a later round found an unclosed CRITICAL whose fix had been asserted in docs but never implemented. Round 4 *dipped* because it found a worse instance of an already-"fixed" responsive defect (the board, not just the action bar) plus four documentation errors made by the orchestrator itself. By round 5 no functional or security defect remained; the residue was gate coverage and doc accuracy. **Every one of these was caught by re-verification or live browser testing — none by the passing test suite.** |
 | Security audit (STRIDE) | 0 Critical, 0 open High in code; 1 High deploy-gated (F2, [SECURITY.md](SECURITY.md)) |
 | Robustness review (2nd pass) | 1 Critical + 4 High + 4 Medium + 1 Low — **all found and fixed** ([SECURITY.md §8](SECURITY.md)) |
 | CockroachDB expert review | 6 findings (0 Critical/High), 3 applied ([docs/COCKROACHDB_REVIEW.md](docs/COCKROACHDB_REVIEW.md)) |
@@ -33,13 +33,13 @@ configured yet (local-only repo).
 | SC-4 | Deployed URL live | ❌ **NOT MET** | Deployment prepared (`infra/template.yaml` validated, `sam build` succeeds) but not executed — gated on user go-ahead and pending CockroachDB Cloud + Bedrock Anthropic access. See "Deferred" below. |
 | SC-5 | Lint + tests + coverage gate | ✅ **PASS** | `make ci`: 348 tests, 89.60% coverage (gate 80%), ruff clean, pip-audit clean. Re-run independently by the orchestrator, not just reported. |
 | SC-6 | Resumability demonstrated | ✅ **PASS** | `tests/integration/test_resumability.py` (mid-run crash, zero duplicate side-effects) + `test_persist_step.py`'s new lease-fencing test (stale holder rejected after reclaim). Both re-verified passing after the fencing fix. |
-| SC-7 | CI green on `main` | ❌ **NOT MET** | No git remote exists, so no Actions run can be inspected — but this is worse than unverifiable. A verifier ran the *pinned* toolchain (gitleaks 8.24.3, the version `gitleaks-action@v3.0.0` installs) and the `secrets` job came back **red** on a false positive (`holder_prefix=f` in a test file — no exposure, a broken gate). An earlier revision of this row claimed the `web`/`security`/`secrets` jobs had been "re-run locally" while listing only `web` and `security` commands; the secret scan had never been run at all. Locally re-executed and green: `lint`, `unit`, `integration`, `web`, `security`. See the tracked defect for the `secrets` job. |
+| SC-7 | CI green on `main` | ❌ **NOT MET** (unobservable) | No git remote exists, so no GitHub Actions run can be inspected — that alone makes this unmeetable here. **All 7 jobs have been re-executed locally and are green**: `lint`, `unit`, `integration`, `security`, `web`, `e2e`, `secrets`, plus `actionlint` clean on the workflow itself. The `secrets` job was genuinely **red** for part of this pass — a false positive (`holder_prefix=f` in a test file, no exposure) that an earlier revision of this row and of SECURITY.md had both claimed "verified green" without ever running gitleaks. It is now fixed and verified by execution at the pinned version: **47 commits scanned, no leaks, exit 0** (and exit 0 over full history too). |
 | SC-8 | License at repo root | ✅ **PASS** | `LICENSE`, MIT, visible at root. |
 | SC-9 | README documents tool/service usage | ✅ **PASS** | README.md's checklist tables, corrected to reflect 2-of-4 CockroachDB tools and the current (fixed) security-finding statuses. |
 
 **6 of 9 fully met. Not met: SC-3 (2 of 4 CockroachDB tools — clears the hackathon's ≥2
 eligibility floor but misses this project's stricter internal bar) and SC-4 (deployment,
-user-gated). SC-7 is unverifiable without a git remote.**
+user-gated). SC-7 is unobservable without a git remote (all 7 jobs verified locally green).**
 
 ## What's built and verified (local-first, cloud-deployable)
 
@@ -125,7 +125,7 @@ vitest: 119 passed (13 files) | build: 87.82kB gz JS / 27.51kB gz CSS
 npm audit --omit=dev: found 0 vulnerabilities
 
 $ cd web && npm run test:e2e   (real Chromium, VITE_MOCK=1 production build; gated in CI)
-14 passed — responsive breakpoints + a11y regression suite
+18 passed — responsive breakpoints + a11y regression suite
 
 $ make demo-local   (against a real local CockroachDB, run twice on separate clusters)
 similarity: 0.9683 / 0.97, recall_latency_ms: 3.089 / 3.259, final state: awaiting_human

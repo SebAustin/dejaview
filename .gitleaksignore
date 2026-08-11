@@ -17,8 +17,10 @@
 # field reports when run unredacted). No credential, live or otherwise, appears anywhere on
 # this line. A later commit reformats the call so the two keyword arguments no longer share
 # a physical line (removing the adjacency that trips the rule for anyone diffing forward),
-# but this fingerprint stays needed because the already-merged commit below is permanently
-# part of `main`'s history and gitleaks' `--log-opts` range scan re-walks that historical
-# diff on every run. (Deliberately not quoting the two keyword names adjacently in this
-# comment either, for the same reason -- it would retrigger the same rule right here.)
+# but the fingerprint is still required today: the flagged commit is part of this branch's
+# history, and the range gitleaks scans on a push/PR includes it. Once this branch is merged
+# and later pushes no longer span that commit, this entry becomes dead weight and can be
+# deleted -- re-run the scan without it to confirm before removing. (Deliberately not quoting
+# the two keyword names adjacently in this comment either -- that would retrigger the rule
+# right here; it did exactly that on the first attempt at writing it.)
 e78f58683700de4ae05f7f8fdaa653564e61da19:tests/e2e/test_baseline_comparison.py:generic-api-key:132
