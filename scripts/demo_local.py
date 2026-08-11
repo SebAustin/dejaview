@@ -53,9 +53,31 @@ def _server_llm_client_factory() -> Any:
     return RuleBasedLLMClient()
 
 
-def _wait_for_health(base_url: str) -> None:
+def _wait_for_health(base_url: str, server_thread: threading.Thread) -> None:
+    """Poll `/health`, but only trust a response from the server we actually spawned.
+
+    `run_server` runs on `server_thread` as a daemon thread; if `ThreadingHTTPServer.__init__`
+    fails to bind (e.g. `OSError: [Errno 48] Address already in use` because a stale prior
+    `demo-local` run, or any other process, still owns `port`), that exception kills
+    `server_thread` almost immediately but — being a daemon thread — does NOT propagate to
+    this (the main) thread or stop the script. Naively polling `/health` afterward would then
+    happily hit whatever *foreign* process is already listening on that port and, if it
+    answers with any 2xx, misreport "server is up" for a server that was never started here
+    (same bug class as `tests/conftest.py`'s `_spawn_local_cluster`: "something answers on the
+    port" != "our process is serving"). So every poll iteration also checks `server_thread`
+    is still alive, and fails loudly the moment it isn't, instead of continuing to trust the
+    port.
+    """
     deadline = time.monotonic() + _HEALTH_TIMEOUT_SECONDS
     while time.monotonic() < deadline:
+        if not server_thread.is_alive():
+            raise RuntimeError(
+                f"local API server thread exited before becoming healthy at {base_url} — "
+                f"likely a port collision (something else is already bound to that port) or a "
+                f"startup error in api.local_server.run_server. Check the traceback printed "
+                f"above by Python's default thread excepthook, free the port (or set "
+                f"API_LOCAL_PORT to an unused one), and retry."
+            )
         try:
             with urllib.request.urlopen(f"{base_url}/health", timeout=1):
                 return
@@ -98,7 +120,7 @@ def main() -> int:
     }
     server_thread = threading.Thread(target=run_server, kwargs=server_kwargs, daemon=True)
     server_thread.start()
-    _wait_for_health(base_url)
+    _wait_for_health(base_url, server_thread)
     print("      server is up.")
 
     print("[3/4] Firing the SC-1 demo incident (checkout-api pool exhaustion, again)...")
@@ -125,6 +147,13 @@ def main() -> int:
     try:
         while True:
             time.sleep(1)
+            if not server_thread.is_alive():
+                print(
+                    "error: local API server thread exited unexpectedly — see the traceback "
+                    "above (printed by Python's default thread excepthook) for the cause.",
+                    file=sys.stderr,
+                )
+                return 1
     except KeyboardInterrupt:
         print("\nStopping.")
     return 0
