@@ -10,17 +10,18 @@ by the orchestrator (not just taken on a subagent's word) as of this writing.
 |---|---|
 | Plan loop | **PASS**, 94/100, 2 iterations ([PLAN.md](PLAN.md) revision log) |
 | Build & verify loop | **SOLID**, 97/100 (initial build) — but see the two later FIX rounds below; that verdict did not hold up |
-| Review & enhance pass | 4 verifier rounds: **FIX 67/100** → **FIX 81/100** → **FIX 85/100** → **FIX 83/100**. The initial 97/100 SOLID was later shown to contain a demo-blocking bug, and a subsequent round found an unclosed CRITICAL whose fix had been asserted in docs but never implemented. Round 4 dipped because it found a *worse* instance of an already-"fixed" responsive defect (the board, not just the action bar) plus four documentation errors made by the orchestrator itself. Every one of these was caught by re-verification or live browser testing — none by the passing test suite. |
+| Review & enhance pass | 5 verifier rounds: **FIX 67** → **FIX 81** → **FIX 85** → **FIX 83** → **FIX 89**. The initial 97/100 SOLID was later shown to contain a demo-blocking bug, and a later round found an unclosed CRITICAL whose fix had been asserted in docs but never implemented. Round 4 *dipped* because it found a worse instance of an already-"fixed" responsive defect (the board, not just the action bar) plus four documentation errors made by the orchestrator itself. By round 5 no functional or security defect remained; the residue was gate coverage and doc accuracy. **Every one of these was caught by re-verification or live browser testing — none by the passing test suite.** |
 | Security audit (STRIDE) | 0 Critical, 0 open High in code; 1 High deploy-gated (F2, [SECURITY.md](SECURITY.md)) |
 | Robustness review (2nd pass) | 1 Critical + 4 High + 4 Medium + 1 Low — **all found and fixed** ([SECURITY.md §8](SECURITY.md)) |
 | CockroachDB expert review | 6 findings (0 Critical/High), 3 applied ([docs/COCKROACHDB_REVIEW.md](docs/COCKROACHDB_REVIEW.md)) |
 | Deployment | **Prepared, not executed** — gated on user go-ahead + pending cloud access |
 | Docs | Complete (README, ARCHITECTURE, ADRs, DEVPOST, VIDEO_SCRIPT, runbook, API reference, SECURITY) |
 
-At commit `06c9c91`: **26** on `main`, **32** on the `enhance/review-pass` branch, **58** total
-(`git rev-list --count main` / `main..06c9c91` / `06c9c91`). The branch has advanced since; the
-earlier figures published here were wrong at their own stamped commit for three consecutive
-rounds, so re-derive rather than trusting this line. No remote configured yet (local-only repo).
+At commit `8b21e02` (HEAD when this was written): **26** on `main`, **39** on the
+`enhance/review-pass` branch, **65** total — `git rev-list --count main` / `main..8b21e02` /
+`8b21e02`. Earlier revisions of this line were wrong at their own stamped commit for three
+consecutive rounds, so re-derive rather than trusting it once the branch moves. No remote
+configured yet (local-only repo).
 
 ## Success criteria (REQUIREMENTS.md)
 
@@ -30,7 +31,7 @@ rounds, so re-derive rather than trusting this line. No remote configured yet (l
 | SC-2 | Vector index used, not full scan | ✅ **PASS** | `tests/integration/test_vector_index.py` asserts `vector search` plan node. Independently re-verified live by both the orchestrator and the CockroachDB Agent Skills review. |
 | SC-3 | **All 4** targeted CockroachDB tools evidenced | ❌ **NOT MET (2 of 4)** | Met: Distributed Vector Indexing (production path, `EXPLAIN`-verified) and the Agent Skills Repo (`docs/COCKROACHDB_REVIEW.md`, substantive, live-verified). Not met: `ccloud` CLI (user login never completed) and the Managed MCP Server (never configured). Honestly reported the same way in README/DEVPOST — not padded. **Note:** the hackathon's own eligibility floor is ≥2 tools, which this clears; SC-3 as written in REQUIREMENTS.md set a stricter internal bar of 4, and that bar is not met. |
 | SC-4 | Deployed URL live | ❌ **NOT MET** | Deployment prepared (`infra/template.yaml` validated, `sam build` succeeds) but not executed — gated on user go-ahead and pending CockroachDB Cloud + Bedrock Anthropic access. See "Deferred" below. |
-| SC-5 | Lint + tests + coverage gate | ✅ **PASS** | `make ci`: 345 tests, 89.60% coverage (gate 80%), ruff clean, pip-audit clean. Re-run independently by the orchestrator, not just reported. |
+| SC-5 | Lint + tests + coverage gate | ✅ **PASS** | `make ci`: 348 tests, 89.60% coverage (gate 80%), ruff clean, pip-audit clean. Re-run independently by the orchestrator, not just reported. |
 | SC-6 | Resumability demonstrated | ✅ **PASS** | `tests/integration/test_resumability.py` (mid-run crash, zero duplicate side-effects) + `test_persist_step.py`'s new lease-fencing test (stale holder rejected after reclaim). Both re-verified passing after the fencing fix. |
 | SC-7 | CI green on `main` | ⚠️ **UNVERIFIABLE HERE** | No git remote configured — no GitHub Actions run exists to inspect. `make ci` (the local equivalent of the workflow) is green, including the now-added `web`/`security`/`secrets` jobs re-run locally (`npm ci && npx tsc -b --noEmit && npm run lint && npm run test && npm run build`, `npm audit --omit=dev`). |
 | SC-8 | License at repo root | ✅ **PASS** | `LICENSE`, MIT, visible at root. |
@@ -43,7 +44,7 @@ user-gated). SC-7 is unverifiable without a git remote.**
 ## What's built and verified (local-first, cloud-deployable)
 
 - Full memory layer (7 tables, vector index, transactional retry, idempotency keys) against a
-  real local CockroachDB — 345 tests, 89.60% coverage.
+  real local CockroachDB — 348 tests, 89.60% coverage.
 - Step-checkpointed, lease-fenced, resumable Bedrock Converse agent loop — kill/resume and
   concurrent-delivery correctness both proven under real fault injection, not just happy-path.
   A second, later robustness pass closed a class of failure-recovery gaps (a non-lease
@@ -101,22 +102,30 @@ user-gated). SC-7 is unverifiable without a git remote.**
 
 ## Build log (headline commands, all independently re-run by the orchestrator)
 
-> **These are point-in-time measurements, not perpetually-current facts.** Every number below —
-> and every test/coverage/commit count elsewhere in this document — was measured at the commit
-> stamped at the end of this section. They drifted silently across three consecutive verifier
-> rounds because they were written as if always true; treat any figure here as stale until
+> **Point-in-time measurements, not perpetually-current facts — all measured at commit
+> `8b21e02`.** Every number below, and every test/coverage/commit count elsewhere in this
+> document, comes from that commit. These drifted silently across four consecutive verifier
+> rounds because they were written as if always true, and a previous attempt to fix that added
+> this warning while pointing at a stamp that didn't exist. Treat any figure here as stale until
 > re-derived with `make ci`, `cd web && npm run test`, and `git rev-list --count`.
 
 ```
+$ git rev-parse --short HEAD
+8b21e02          # 26 on main + 39 on enhance/review-pass = 65 total
+
 $ make ci
-345 passed, 89.60% coverage (gate 80%)
+348 passed, 89.60% coverage (gate 80%)
 ruff check: All checks passed!
 ruff format --check: 104 files already formatted
 pip-audit: No known vulnerabilities found
 
 $ cd web && npm ci && npx tsc -b --noEmit && npm run lint && npm run test && npm run build && npm audit --omit=dev
-tsc: clean | oxlint: 0 errors (2 fast-refresh warnings, non-blocking) | vitest: 119 passed (13 files)
-build: 87.78kB gz JS / 27.23kB gz CSS | npm audit --omit=dev: found 0 vulnerabilities
+tsc: clean (now includes web/e2e via tsconfig.e2e.json) | oxlint: 0 errors, 3 pre-existing warnings
+vitest: 119 passed (13 files) | build: 87.82kB gz JS / 27.51kB gz CSS
+npm audit --omit=dev: found 0 vulnerabilities
+
+$ cd web && npm run test:e2e   (real Chromium, VITE_MOCK=1 production build; gated in CI)
+14 passed — responsive breakpoints + a11y regression suite
 
 $ make demo-local   (against a real local CockroachDB, run twice on separate clusters)
 similarity: 0.9683 / 0.97, recall_latency_ms: 3.089 / 3.259, final state: awaiting_human

@@ -199,7 +199,10 @@ Container: `max-width: 1600px; margin-inline: auto; padding-inline: var(--space-
 #### Verified responsive behavior
 
 Measured in Chromium against a production `VITE_MOCK=1` build (`web/e2e/board-responsive.spec.ts`
-now asserts this, so it can't silently regress again):
+asserts this, and a dedicated `e2e` job in `.github/workflows/ci.yml` runs it on every push/PR —
+so a regression fails CI rather than passing silently. An earlier revision of this document
+claimed the same non-regression guarantee while the suite was wired into **no** gate at all;
+it only ran if a human typed `npm run test:e2e`):
 
 | Route | 320px | 375px | 768px | 1024px | 1440px |
 |---|---|---|---|---|---|
@@ -215,8 +218,11 @@ now asserts this, so it can't silently regress again):
   `connection-pill` ("Live · polling every 4s") overflows by ~55px on **both** routes. Recorded
   rather than papered over — an earlier revision of this document claimed a verified 375px floor
   based on measuring only the detail page, while the board had 444px of overflow at that width.
-- **Known cosmetic gap:** the FilterBar severity/state multi-selects render cramped (overlapping
-  option text) between 375px and 1024px. Functional, not fixed, not measured by the overflow gate.
+- **Fixed:** the FilterBar `<select multiple>` boxes used to slice their last visible option
+  (`clientHeight` 52px against an 18px option row). This was originally recorded here as
+  occurring "between 375px and 1024px" — wrong: it was width-*independent* and visible at the
+  1440px demo target. The listbox now sizes to an exact multiple of one option row, verified
+  clean at 375/768/1024/1440/1920px.
 
 ### 2.1 App shell (all routes)
 
