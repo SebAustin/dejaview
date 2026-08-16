@@ -24,7 +24,7 @@ import psycopg
 from agent.fake_client import FakeLLMClient, fake_embed, tool_use_turn
 from agent.loop import run_agent_loop
 from api.agent_invoker import RecordingAgentInvoker
-from chaos.client import DirectFunctionPoster
+from chaos.client import DirectFunctionPoster, IngestResult
 from chaos.scenarios import ChaosIncident
 from memory import resolution_store, run_step_store, vector_store
 from memory.logging_config import get_logger
@@ -148,21 +148,41 @@ def _find_step(steps: Sequence[AgentRunStep], tool_name: str) -> AgentRunStep:
     raise DemoScenarioError(f"agent run never called {tool_name!r} — check the script/loop")
 
 
-def run_demo_scenario(
+def post_incident_b(conn: psycopg.Connection, *, api_key: str) -> IngestResult:
+    """Fire incident B through the real ingest API path (`api.router.route`) and return the
+    raw ingest result (`chaos.client.IngestResult`) — nothing else. Split out from
+    `run_demo_scenario` so a caller that wants to observe/print "the incident just landed"
+    as its own beat (`scripts/demo_video`'s B3) can do so before driving the agent loop.
+
+    The agent's own async-invoke is a no-op here (`RecordingAgentInvoker`) — callers drive
+    the loop themselves via `run_scripted_recall`, exactly like `run_demo_scenario` always
+    has.
+    """
+    invoker = RecordingAgentInvoker()
+    poster = DirectFunctionPoster(
+        conn=conn, agent_invoker=invoker, llm_client=None, api_key=api_key
+    )
+    return poster.post(INCIDENT_B)
+
+
+def run_scripted_recall(
     conn: psycopg.Connection,
     *,
-    api_key: str,
+    ingest_result: IngestResult,
     incident_a_id: UUID,
     holder: str = "demo-scenario",
 ) -> DemoScenarioResult:
-    """Fire incident B through the real ingest API, drive the agent loop, return the outcome.
+    """Drive the real agent loop for an already-posted incident B (`post_incident_b`) and
+    return the outcome — the recall + diagnosis + remediation half of the SC-1 story, split
+    out so `scripts/demo_video` can present "the incident arrives" (B3) and "the agent
+    recalls" (B4)/"the fix it proposes" (B5) as separate beats without posting incident B
+    twice.
 
     Args:
         conn: An open psycopg connection to a database already seeded via
             `chaos.seed.seed_database` (so `incident_a_id` — the anchor's incident id — has
             a resolved precedent + embedded memories to recall).
-        api_key: Must match the configured `api.config.API_KEY` (tests/`make demo-local`
-            set this via the environment / monkeypatch).
+        ingest_result: The `chaos.client.IngestResult` `post_incident_b` returned.
         incident_a_id: The seeded anchor incident's id, for the caller's own bookkeeping
             (also independently re-derived via `top_match.source_incident_id` — the
             assertion doesn't just trust this parameter).
@@ -172,11 +192,6 @@ def run_demo_scenario(
         A `DemoScenarioResult` — the caller (test or CLI) decides what to assert/print.
     """
     llm = _build_scripted_client(conn, INCIDENT_B.description)
-
-    invoker = RecordingAgentInvoker()
-    poster = DirectFunctionPoster(conn=conn, agent_invoker=invoker, llm_client=llm, api_key=api_key)
-    ingest_result = poster.post(INCIDENT_B)
-
     outcome = run_agent_loop(conn, ingest_result.run_id, llm_client=llm, holder=holder)
 
     steps = run_step_store.get_run_steps(conn, ingest_result.run_id)
@@ -206,4 +221,45 @@ def run_demo_scenario(
     )
 
 
-__all__ = ["INCIDENT_B", "DemoScenarioError", "DemoScenarioResult", "run_demo_scenario"]
+def run_demo_scenario(
+    conn: psycopg.Connection,
+    *,
+    api_key: str,
+    incident_a_id: UUID,
+    holder: str = "demo-scenario",
+) -> DemoScenarioResult:
+    """Fire incident B through the real ingest API, drive the agent loop, return the outcome.
+
+    Thin composition of `post_incident_b` + `run_scripted_recall` — kept as a single entry
+    point for callers (`tests/e2e/test_demo_scenario.py`, `make demo-local`) that don't need
+    "the incident just landed" as its own observable step. Behavior is unchanged from before
+    this module was split.
+
+    Args:
+        conn: An open psycopg connection to a database already seeded via
+            `chaos.seed.seed_database` (so `incident_a_id` — the anchor's incident id — has
+            a resolved precedent + embedded memories to recall).
+        api_key: Must match the configured `api.config.API_KEY` (tests/`make demo-local`
+            set this via the environment / monkeypatch).
+        incident_a_id: The seeded anchor incident's id, for the caller's own bookkeeping
+            (also independently re-derived via `top_match.source_incident_id` — the
+            assertion doesn't just trust this parameter).
+        holder: The agent-loop lease holder id for this invocation.
+
+    Returns:
+        A `DemoScenarioResult` — the caller (test or CLI) decides what to assert/print.
+    """
+    ingest_result = post_incident_b(conn, api_key=api_key)
+    return run_scripted_recall(
+        conn, ingest_result=ingest_result, incident_a_id=incident_a_id, holder=holder
+    )
+
+
+__all__ = [
+    "INCIDENT_B",
+    "DemoScenarioError",
+    "DemoScenarioResult",
+    "post_incident_b",
+    "run_demo_scenario",
+    "run_scripted_recall",
+]

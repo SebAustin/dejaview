@@ -1,4 +1,4 @@
-.PHONY: sync lint format format-check test-unit test-integration test coverage audit ci migrate smoke-bedrock api-local seed demo-local baseline build-ApiFunction build-AgentFunction build-SweeperFunction
+.PHONY: sync lint format format-check test-unit test-integration test coverage audit ci migrate smoke-bedrock api-local seed demo-local demo-video baseline build-ApiFunction build-AgentFunction build-SweeperFunction
 
 # One-time / per-dependency-change environment sync.
 sync:
@@ -61,6 +61,17 @@ seed:
 # DATABASE_URL/API_KEY must be set and the schema already migrated (`make migrate`).
 demo-local:
 	uv run python -m scripts.demo_local
+
+# Recording-paced presenter mode (scripts/demo_video/): the full hackathon story — seeded
+# corpus, the vector-index EXPLAIN proof, a new incident, the agent's recall + proposed fix,
+# the memory-vs-no-memory comparison, a real kill/resume, and the resolution that creates a
+# new recallable memory — as 8 paced, banner'd beats against a real local CockroachDB, with
+# structured-log noise suppressed for legibility. Leaves the local API server running
+# afterward. Pass ARGS="--no-pause --json-out /path/to/evidence.json" for CI/gate runs or to
+# capture machine-readable evidence. DATABASE_URL/API_KEY must be set and the schema already
+# migrated (`make migrate`).
+demo-video:
+	uv run python -m scripts.demo_video $(ARGS)
 
 # Memory-vs-no-memory baseline comparison (PLAN.md §12, chaos/baseline.py): runs the same
 # SC-1-anchored incident through the real agent loop twice — search_memory genuinely offered,

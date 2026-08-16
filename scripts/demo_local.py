@@ -25,8 +25,6 @@ import os
 import sys
 import threading
 import time
-import urllib.error
-import urllib.request
 from typing import Any
 
 from agent.fake_client import RuleBasedLLMClient
@@ -34,9 +32,7 @@ from api.local_server import DEFAULT_HOST, DEFAULT_PORT, run_server
 from chaos.demo_scenario import run_demo_scenario
 from chaos.seed import DEFAULT_SEED, seed_database
 from memory import connection as connection_module
-
-_HEALTH_TIMEOUT_SECONDS = 10.0
-_HEALTH_POLL_INTERVAL_SECONDS = 0.2
+from scripts.local_server_utils import wait_for_health as _wait_for_health
 
 
 def _is_live() -> bool:
@@ -51,39 +47,6 @@ def _server_llm_client_factory() -> Any:
 
         return BedrockLLMClient()
     return RuleBasedLLMClient()
-
-
-def _wait_for_health(base_url: str, server_thread: threading.Thread) -> None:
-    """Poll `/health`, but only trust a response from the server we actually spawned.
-
-    `run_server` runs on `server_thread` as a daemon thread; if `ThreadingHTTPServer.__init__`
-    fails to bind (e.g. `OSError: [Errno 48] Address already in use` because a stale prior
-    `demo-local` run, or any other process, still owns `port`), that exception kills
-    `server_thread` almost immediately but — being a daemon thread — does NOT propagate to
-    this (the main) thread or stop the script. Naively polling `/health` afterward would then
-    happily hit whatever *foreign* process is already listening on that port and, if it
-    answers with any 2xx, misreport "server is up" for a server that was never started here
-    (same bug class as `tests/conftest.py`'s `_spawn_local_cluster`: "something answers on the
-    port" != "our process is serving"). So every poll iteration also checks `server_thread`
-    is still alive, and fails loudly the moment it isn't, instead of continuing to trust the
-    port.
-    """
-    deadline = time.monotonic() + _HEALTH_TIMEOUT_SECONDS
-    while time.monotonic() < deadline:
-        if not server_thread.is_alive():
-            raise RuntimeError(
-                f"local API server thread exited before becoming healthy at {base_url} — "
-                f"likely a port collision (something else is already bound to that port) or a "
-                f"startup error in api.local_server.run_server. Check the traceback printed "
-                f"above by Python's default thread excepthook, free the port (or set "
-                f"API_LOCAL_PORT to an unused one), and retry."
-            )
-        try:
-            with urllib.request.urlopen(f"{base_url}/health", timeout=1):
-                return
-        except (urllib.error.URLError, ConnectionError, TimeoutError):
-            time.sleep(_HEALTH_POLL_INTERVAL_SECONDS)
-    raise RuntimeError(f"local API server did not become healthy at {base_url} in time")
 
 
 def main() -> int:
