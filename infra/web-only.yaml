@@ -1,0 +1,136 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Description: >
+  DejaView — standalone static-dashboard hosting (S3 + CloudFront), decoupled from the full
+  DejaView stack (infra/template.yaml). Deploys ONLY the web/ resources: a private S3 bucket
+  (public access fully blocked, OAC-restricted), a CloudFront distribution with SPA routing
+  fallback, and a security response-headers policy. NO Lambda, API Gateway, Bedrock IAM, SSM
+  parameters, or AWS::Budgets — those require the CockroachDB Cloud cluster + SSM secrets
+  that do not yet exist and stay in infra/template.yaml only. Exists so the hackathon
+  submission has a working demo URL (VITE_MOCK=1 mock fixtures, no backend, visible "DEMO"
+  badge). Resource shapes are copied from template.yaml's web/ resources for consistency but
+  this template is fully standalone — deployable and deletable independently.
+
+Parameters:
+  Stage:
+    Type: String
+    Default: demo
+    AllowedPattern: "[a-z0-9-]+"
+    Description: Suffixes every resource name; keeps this stack's resources distinct from infra/template.yaml's (e.g. dejaview-web-dev-<account>).
+
+Resources:
+  # ---------------------------------------------------------------------------------------
+  # Private bucket — no ACLs, no public policy, all four PublicAccessBlock switches on.
+  # CloudFront (via OAC) is the only reader, enforced by WebBucketPolicy below.
+  # ---------------------------------------------------------------------------------------
+  WebBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Delete # standalone demo bucket — teardown should remove it cleanly (see infra/deploy_web_only.sh teardown section)
+    UpdateReplacePolicy: Delete
+    Properties:
+      BucketName: !Sub "dejaview-web-${Stage}-${AWS::AccountId}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: { SSEAlgorithm: AES256 }
+      VersioningConfiguration: { Status: Enabled } # cheap rollback to the previous dashboard build
+      OwnershipControls:
+        Rules:
+          - ObjectOwnership: BucketOwnerEnforced # disables ACLs entirely; OAC + bucket policy only
+
+  WebBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref WebBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: AllowCloudFrontServicePrincipalReadOnly
+            Effect: Allow
+            Principal: { Service: cloudfront.amazonaws.com }
+            Action: s3:GetObject
+            Resource: !Sub "${WebBucket.Arn}/*"
+            Condition:
+              StringEquals:
+                AWS:SourceArn: !Sub "arn:${AWS::Partition}:cloudfront::${AWS::AccountId}:distribution/${CloudFrontDistribution.Id}"
+
+  WebOriginAccessControl:
+    Type: AWS::CloudFront::OriginAccessControl
+    Properties:
+      OriginAccessControlConfig:
+        Name: !Sub dejaview-web-oac-${Stage}
+        OriginAccessControlOriginType: s3
+        SigningBehavior: always
+        SigningProtocol: sigv4
+
+  WebSecurityHeadersPolicy:
+    Type: AWS::CloudFront::ResponseHeadersPolicy
+    Properties:
+      ResponseHeadersPolicyConfig:
+        Name: !Sub dejaview-web-security-headers-${Stage}
+        SecurityHeadersConfig:
+          StrictTransportSecurity:
+            AccessControlMaxAgeSec: 31536000
+            IncludeSubdomains: true
+            Preload: true
+            Override: true
+          ContentTypeOptions: { Override: true }
+          FrameOptions: { FrameOption: DENY, Override: true }
+          ReferrerPolicy: { ReferrerPolicy: strict-origin-when-cross-origin, Override: true }
+          # Locked-down CSP: the mock-mode dashboard (VITE_MOCK=1) makes zero external network
+          # calls — no api Lambda, no third-party fonts/CDNs — so connect-src is 'self' only,
+          # tighter than infra/template.yaml's CSP (which allows the live api Function URL).
+          ContentSecurityPolicy:
+            ContentSecurityPolicy: "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; object-src 'none'"
+            Override: true
+
+  CloudFrontDistribution:
+    Type: AWS::CloudFront::Distribution
+    Properties:
+      DistributionConfig:
+        Comment: !Sub "DejaView dashboard (standalone web-only, ${Stage})"
+        Enabled: true
+        DefaultRootObject: index.html
+        HttpVersion: http2and3
+        PriceClass: PriceClass_100 # demo scope: NA/EU edge locations only, keeps cost minimal
+        Origins:
+          - Id: WebBucketOrigin
+            DomainName: !GetAtt WebBucket.RegionalDomainName
+            OriginAccessControlId: !GetAtt WebOriginAccessControl.Id
+            S3OriginConfig: { OriginAccessIdentity: "" } # required-empty when using OAC (not legacy OAI)
+        DefaultCacheBehavior:
+          TargetOriginId: WebBucketOrigin
+          ViewerProtocolPolicy: redirect-to-https
+          AllowedMethods: [GET, HEAD, OPTIONS]
+          CachedMethods: [GET, HEAD]
+          Compress: true
+          CachePolicyId: 658327ea-f89d-4fab-a63d-7e88639e58f6 # AWS-managed "CachingOptimized"
+          ResponseHeadersPolicyId: !Ref WebSecurityHeadersPolicy
+        # SPA client-side routing (react-router-dom BrowserRouter) — a deep link like
+        # /incidents/<id> is not a real S3 key, so S3 returns 403 (private bucket via OAC) /
+        # 404; rewrite both to index.html with 200 so the SPA router takes over client-side.
+        CustomErrorResponses:
+          - ErrorCode: 403
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+            ErrorCachingMinTTL: 10
+          - ErrorCode: 404
+            ResponseCode: 200
+            ResponsePagePath: /index.html
+            ErrorCachingMinTTL: 10
+        ViewerCertificate:
+          CloudFrontDefaultCertificate: true # default *.cloudfront.net cert; no custom domain in scope
+
+Outputs:
+  WebBucketName:
+    Description: S3 bucket for the built dashboard; target of `aws s3 sync web/dist s3://<this>`.
+    Value: !Ref WebBucket
+  CloudFrontDomainName:
+    Description: Public dashboard URL (https://<this>) — the hackathon demo URL.
+    Value: !GetAtt CloudFrontDistribution.DomainName
+  CloudFrontDistributionId:
+    Description: Target of `aws cloudfront create-invalidation` after each redeploy.
+    Value: !Ref CloudFrontDistribution
