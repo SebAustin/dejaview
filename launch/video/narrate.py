@@ -15,10 +15,8 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
-SCRIPT = Path(
-    "/Users/sebastienhenry/Documents/Hackathons/"
-    "CockroachDB × AWS Hackathon - Build with Agentic Memory/docs/VIDEO_SCRIPT.md"
-)
+REPO_ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = REPO_ROOT / "docs" / "VIDEO_SCRIPT.md"
 WORK = Path("/tmp/dejaview-video")
 AUDIO = WORK / "audio"
 FRAMES = WORK / "frames"
@@ -47,7 +45,8 @@ class Beat:
 
 
 def load_beats() -> list[Beat]:
-    rows = [l for l in SCRIPT.read_text().splitlines() if re.match(r"^\| \*\*[012]:", l)]
+    lines = SCRIPT.read_text().splitlines()
+    rows = [ln for ln in lines if re.match(r"^\| \*\*[012]:", ln)]
     beats = []
     for i, row in enumerate(rows):
         cells = [c.strip() for c in row.strip().strip("|").split("|")]
@@ -61,16 +60,16 @@ def load_beats() -> list[Beat]:
 def synth(beat: Beat, wpm: int) -> float:
     """Render one beat to wav; return its duration in seconds."""
     aiff, wav = AUDIO / f"b{beat.idx}.aiff", AUDIO / f"b{beat.idx}.wav"
-    subprocess.run(
-        ["say", "-v", VOICE, "-r", str(wpm), "-o", str(aiff), beat.text], check=True
-    )
+    subprocess.run(["say", "-v", VOICE, "-r", str(wpm), "-o", str(aiff), beat.text], check=True)
     subprocess.run(
         ["ffmpeg", "-y", "-v", "error", "-i", str(aiff), "-ar", "48000", "-ac", "2", str(wav)],
         check=True,
     )
     out = subprocess.run(
         ["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(wav)],
-        capture_output=True, text=True, check=True,
+        capture_output=True,
+        text=True,
+        check=True,
     )
     return float(out.stdout.strip())
 
@@ -91,11 +90,18 @@ def main() -> int:
 
     # Per-beat segment length = padded speech length, split evenly across that beat's stills.
     plan = []
-    for beat, d in zip(beats, durs):
+    for beat, d in zip(beats, durs, strict=True):
         seg = d + HEAD_PAD + TAIL_PAD
         per = seg / len(beat.frames)
-        plan.append({"beat": beat.idx, "audio": round(d, 3), "segment": round(seg, 3),
-                     "frames": beat.frames, "per_frame": round(per, 3)})
+        plan.append(
+            {
+                "beat": beat.idx,
+                "audio": round(d, 3),
+                "segment": round(seg, 3),
+                "frames": beat.frames,
+                "per_frame": round(per, 3),
+            }
+        )
 
     (WORK / "narration_plan.json").write_text(json.dumps(plan, indent=2))
 
@@ -118,9 +124,20 @@ def main() -> int:
 
     for name, secs in (("sil_head", HEAD_PAD), ("sil_tail", TAIL_PAD)):
         subprocess.run(
-            ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i",
-             "anullsrc=channel_layout=stereo:sample_rate=48000", "-t", str(secs),
-             str(AUDIO / f"{name}.wav")], check=True,
+            [
+                "ffmpeg",
+                "-y",
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "anullsrc=channel_layout=stereo:sample_rate=48000",
+                "-t",
+                str(secs),
+                str(AUDIO / f"{name}.wav"),
+            ],
+            check=True,
         )
 
     print(f"\ntotal runtime: {sum(p['segment'] for p in plan):.1f}s")
