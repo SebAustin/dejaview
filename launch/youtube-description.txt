@@ -1,0 +1,67 @@
+At 3am, the fix for the incident you're staring at usually already exists — in a Slack
+thread, a stale postmortem, or someone else's head. DejaView is an on-call triage agent
+that answers two questions with evidence: have we seen this before, and what actually
+fixed it?
+
+In this run, a new incident recalls a 9-day-old precedent at 97% cosine similarity in
+2.5ms and proposes the fix that genuinely worked then — raise max_connections, add a
+circuit breaker. Every number on screen is from a live run against a real CockroachDB.
+
+Built for the CockroachDB × AWS "Build with Agentic Memory" hackathon.
+
+⏱ CHAPTERS
+0:00 Cold open — the 3am problem
+0:09 Seeding real incident history
+0:24 The hero moment — recall with evidence
+1:01 Proof: it's a real index scan, not a full scan
+1:18 Does memory actually help? A real control
+1:49 Killed mid-run, resumed from checkpoints
+2:10 Honest scope — what we used and what we didn't
+2:34 Close
+
+🔗 LINKS
+Code:      https://github.com/SebAustin/dejaview
+Live demo: https://dyiwxvgdxjec3.cloudfront.net
+
+🧠 WHY COCKROACHDB IS THE INTERESTING PART
+It holds two different kinds of memory, and it's the only datastore in the system:
+
+• Semantic memory — a VECTOR(1024) column with a distributed vector index over past
+  incidents and their resolutions. Recall is ORDER BY embedding <=> $1 LIMIT k.
+• The agent's own execution memory — every step of the Bedrock Converse tool-use loop
+  commits an atomic checkpoint keyed (run_id, step_index). Kill the process mid-triage
+  and the next invocation rebuilds the exact conversation from CockroachDB and continues,
+  guarded by a run lease so at-least-once redelivery can't double-spend on Bedrock.
+
+That's what 1:49 shows: crashed after step 2, resumed by a fresh holder reading only
+checkpoints, zero duplicate side-effects.
+
+📊 WE MEASURED IT INSTEAD OF ASSERTING IT
+1:18 is a real control, not a demo trick. The same incident runs through the same agent
+loop twice against the same seeded database — once with search_memory genuinely withheld
+from the model's toolConfig, not a cooperative fake declining to call it. Memory arm
+cites the precedent at 0.9683 and quotes the historical fix. Control arm cites nothing
+and falls back to a generic playbook.
+
+🛠 STACK
+CockroachDB (vector index + transactional state) · AWS Bedrock (Titan Embed v2, Claude
+via Converse) · AWS Lambda · S3 + CloudFront · Python · React + TypeScript · AWS SAM
+
+⚠️ HONEST NOTES
+• Narration is synthesized (macOS text-to-speech), not a human read.
+• 2 of the 4 targeted CockroachDB tools are genuinely used: Distributed Vector Indexing
+  (production path, EXPLAIN-verified) and the Agent Skills repo (it reviewed this actual
+  schema and found 6 issues). The ccloud CLI and Managed MCP Server were not used — we'd
+  rather report that than pad the count.
+• Bedrock Titan embeddings are live-verified. Claude reasoning is wired but our account's
+  Anthropic model access was still pending, so this run uses a deterministic client with
+  an identical tool-calling contract.
+• The live demo link runs the dashboard in demo mode (fixture data, visible DEMO badge).
+  The full stack is validated but not deployed — it needs a CockroachDB Cloud cluster and
+  Bedrock model access.
+
+An engineering detail worth the watch at 1:01: CREATE VECTOR INDEX with no opclass
+silently builds an L2 index. Cosine queries against it still return correct results —
+they just full-scan. Correctness testing will never catch it. Only EXPLAIN will.
+
+#CockroachDB #AWS #Bedrock #VectorSearch #AIAgents #SRE #IncidentResponse #Hackathon
