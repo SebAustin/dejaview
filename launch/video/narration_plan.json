@@ -1,0 +1,77 @@
+[
+  {
+    "beat": 0,
+    "audio": 8.357,
+    "segment": 9.557,
+    "frames": [
+      "card_open"
+    ],
+    "per_frame": 9.557
+  },
+  {
+    "beat": 1,
+    "audio": 14.106,
+    "segment": 15.306,
+    "frames": [
+      "term_b1"
+    ],
+    "per_frame": 15.306
+  },
+  {
+    "beat": 2,
+    "audio": 35.689,
+    "segment": 36.889,
+    "frames": [
+      "real_detail_hero",
+      "real_detail_diagnosis",
+      "real_detail_timeline"
+    ],
+    "per_frame": 12.296
+  },
+  {
+    "beat": 3,
+    "audio": 15.902,
+    "segment": 17.102,
+    "frames": [
+      "term_b2"
+    ],
+    "per_frame": 17.102
+  },
+  {
+    "beat": 4,
+    "audio": 29.114,
+    "segment": 30.314,
+    "frames": [
+      "term_b6"
+    ],
+    "per_frame": 30.314
+  },
+  {
+    "beat": 5,
+    "audio": 19.946,
+    "segment": 21.146,
+    "frames": [
+      "term_b7"
+    ],
+    "per_frame": 21.146
+  },
+  {
+    "beat": 6,
+    "audio": 23.014,
+    "segment": 24.214,
+    "frames": [
+      "card_tools"
+    ],
+    "per_frame": 24.214
+  },
+  {
+    "beat": 7,
+    "audio": 12.259,
+    "segment": 13.459,
+    "frames": [
+      "real_board",
+      "card_close"
+    ],
+    "per_frame": 6.729
+  }
+]

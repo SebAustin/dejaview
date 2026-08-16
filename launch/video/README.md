@@ -1,7 +1,21 @@
 # Demo video — how it was made, and how to remake it
 
-`launch/dejaview-demo.mp4` — **2:56.5**, 1920×1080, H.264, silent (narration is recorded over
-it; the script is [`docs/VIDEO_SCRIPT.md`](../../docs/VIDEO_SCRIPT.md)).
+Two cuts, both 1920×1080 H.264:
+
+| File | Runtime | Audio | Use |
+|---|---|---|---|
+| `launch/dejaview-demo-narrated.mp4` | **2:49.4** | AAC, synthesized narration | **Submit this one.** Watchable as-is. |
+| `launch/dejaview-demo.mp4` | **2:56.5** | silent | Record your own voice over it instead. |
+
+The narration is macOS `say` (voice *Samantha*, 190 wpm), generated from
+[`docs/VIDEO_SCRIPT.md`](../../docs/VIDEO_SCRIPT.md) by `narrate.py` — a synthetic voice, not a
+human read. If you'd rather use your own voice, use the silent cut; the script carries per-beat
+word budgets so a live read lands on the same beats.
+
+`narrate.py` measures each beat's real audio length and stretches that beat's *visuals* to fit,
+rather than squeezing speech into fixed slots — so nothing sounds rushed. It raises the speaking
+rate in steps only if the natural read would breach the <3:00 limit (it did: 170 wpm ran to
+3:00.4, so 190 wpm was selected automatically).
 
 ## Everything on screen is real
 
