@@ -27,7 +27,8 @@ Live demo: https://dyiwxvgdxjec3.cloudfront.net
 It holds two different kinds of memory, and it's the only datastore in the system:
 
 • Semantic memory — a VECTOR(1024) column with a distributed vector index over past
-  incidents and their resolutions. Recall is ORDER BY embedding <=> $1 LIMIT k.
+  incidents and their resolutions. Recall is a single ORDER BY on the cosine-distance
+  operator with a LIMIT k — one query, no separate vector store.
 • The agent's own execution memory — every step of the Bedrock Converse tool-use loop
   commits an atomic checkpoint keyed (run_id, step_index). Kill the process mid-triage
   and the next invocation rebuilds the exact conversation from CockroachDB and continues,

@@ -1,12 +1,12 @@
 # DejaView — Devpost Submission Draft
 
-Answers structured against the CockroachDB × AWS "Build with Agentic Memory" hackathon
+Answers structured against the CockroachDB x AWS "Build with Agentic Memory" hackathon
 submission form. Repo URL / live demo URL / video URL are left as placeholders for the user
 to fill in after publishing — not filled in here.
 
-- **Repo URL:** `<REPO_URL_PENDING>`
+- **Repo URL:** https://github.com/SebAustin/dejaview
 - **Live demo URL:** `https://dyiwxvgdxjec3.cloudfront.net` — the dashboard in demo mode (in-memory fixtures, visible DEMO badge, no backend). The full stack is prepared but not deployed; see "What's next".
-- **Video URL:** `<VIDEO_URL_PENDING>`
+- **Video URL:** (paste after uploading launch/dejaview-demo-narrated.mp4 to YouTube/Vimeo)
 
 ---
 
@@ -101,7 +101,7 @@ Honest accounting — **2 of the 4 targeted tools made it into the shipped syste
 - **Distributed Vector Indexing — genuinely used, in the production path, verified.**
   `memory/schema.sql` defines `CREATE VECTOR INDEX memories_embedding_cos_idx ON
   dejaview.memories (embedding vector_cosine_ops)`; every triage's `search_memory` tool call
-  runs `ORDER BY embedding <=> $1 LIMIT $2` against it. We verified with `EXPLAIN` (not just
+  runs a single `ORDER BY` on the cosine-distance operator with a `LIMIT` against it. We verified with `EXPLAIN` (not just
   correctness) that the planner actually uses the index — a genuine gotcha we hit along the
   way: a plain `CREATE VECTOR INDEX` with no opclass silently defaults to an L2 index and
   **full-scans** a cosine query even though the returned similarity values are still correct.
