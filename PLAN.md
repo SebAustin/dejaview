@@ -649,7 +649,7 @@ baseline is defined explicitly and fairly:
   - **D5 (prod vector index unverified):** Added the **M0.5 provision gate** (hard gate) — verify
     the vector index + SC-2 EXPLAIN on the real serverless cluster before further cloud build;
     contingency R2b (Standard-tier trial or documented brute-force degradation); noted provided
-    creds/CA for cluster `<CRDB_CLUSTER_ID>-…`, host pending (§7, §10 R2b, §11).
+    creds/CA for cluster `<CRDB_CLUSTER_ID>`, host pending (§7, §10 R2b, §11).
   - **D6 (cost guardrail):** Added AWS Budgets $10 alarm (M0.5), a per-key **daily invocation
     ceiling** via `api_usage` counter in CRDB (429 before Bedrock), and risk R7 for public-key
     spend abuse (§2.4, §3, §9, §10).
