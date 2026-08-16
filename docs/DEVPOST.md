@@ -5,7 +5,7 @@ submission form. Repo URL / live demo URL / video URL are left as placeholders f
 to fill in after publishing — not filled in here.
 
 - **Repo URL:** `<REPO_URL_PENDING>`
-- **Live demo URL:** `<DEPLOYED_URL_PENDING>`
+- **Live demo URL:** `https://dyiwxvgdxjec3.cloudfront.net` — the dashboard in demo mode (in-memory fixtures, visible DEMO badge, no backend). The full stack is prepared but not deployed; see "What's next".
 - **Video URL:** `<VIDEO_URL_PENDING>`
 
 ---
@@ -118,7 +118,7 @@ Honest accounting — **2 of the 4 targeted tools made it into the shipped syste
   `docs/COCKROACHDB_REVIEW.md`.
 - **`ccloud` CLI — not used.** `ccloud` was installed locally but never authenticated during
   this build; no CockroachDB Cloud cluster was ever provisioned or connected to. All
-  verification (schema, index, recall, resumability, the 292-test suite) ran against a local
+  verification (schema, index, recall, resumability, the 348-test suite) ran against a local
   single-node `cockroach` binary. Cloud provisioning is prepared as SQL
   (`infra/grants.sql`, a least-privilege-grants script meant to be run once a cluster exists)
   but pending the account access needed to actually create one.
@@ -206,6 +206,25 @@ AWS SAM for the (not-yet-deployed) infrastructure.
    The fix was a per-step `ordinal` column added to the key — small in diff size, but the kind
    of bug that's invisible in single-tool-call testing and only shows up under real
    parallel-tool-use load.
+7. **Fix text doesn't rank on symptom similarity — a genuine retrieval insight, not just a
+   bug.** `search_memory`'s highest-similarity match is very often an *episodic* memory (what
+   an incident looked like) rather than a *procedural* one (what actually fixed it) — a
+   chaos-fired incident routinely comes back a near-exact symptom-text twin of its own seeded
+   episodic anchor (similarity ~1.00), even when the real fix is sitting right next to it in
+   the same result window. Grounding a remediation on the top match's raw content produced a
+   "fix" that just restated the symptom back at the user. The retrieval system was working
+   correctly — cosine similarity on incident *descriptions* naturally favors other incident
+   *descriptions*, not their linked fixes. The resolution wasn't a smarter query; it was a
+   selection policy layered on top of an honest recall (`agent/memory_selection.py::
+   best_procedural_fix`): given the matches `search_memory` already returned, find the
+   procedural memory sharing the top match's `source_incident_id`, and refuse to fall back to
+   quoting the episodic match as if it were a fix. Both `agent/fake_client.py`'s demo autopilot
+   and `chaos/baseline.py`'s memory-arm client share this one selection policy so it can't drift
+   between the demo path and the measured baseline. Compounding this, `chaos.seed.seed_database`
+   originally wasn't idempotent, so repeated runs against an already-seeded database could
+   accumulate near-duplicate anchor incidents and push the real fix's memory row out of the
+   top-`k` recall window entirely — fixed by making re-seeding replace the corpus 1:1 instead of
+   appending to it.
 
 ## What's next / what we'd build with more time
 

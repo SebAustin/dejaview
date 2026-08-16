@@ -1,0 +1,140 @@
+{
+  "seed": 20260720,
+  "b1_memory_before": {
+    "seed": 20260720,
+    "total_incidents": 13,
+    "total_memories": 24,
+    "resolved_incidents": 12,
+    "anchor_incident_id": "56263d4a-52ec-4eff-b799-089f3d3bd597",
+    "examples": [
+      {
+        "incident_id": "56263d4a-52ec-4eff-b799-089f3d3bd597",
+        "service": "checkout-api",
+        "title": "checkout-api database connection pool exhausted",
+        "resolution_text": "Raised max_connections from 100 to 400 on the checkout-api connection pool and added a circuit breaker with exponential backoff on the connection-acquire path so exhaustion fails fast instead of cascading. Root cause was a slow downstream query holding connections open under load.",
+        "days_ago": 9,
+        "is_anchor": true
+      },
+      {
+        "incident_id": "acdea6e9-5189-495f-ac6d-059c2a1a6102",
+        "service": "inventory-service",
+        "title": "inventory-service memory leak causing periodic OOM kills",
+        "resolution_text": "Found an unbounded in-memory cache with no eviction policy; added an LRU cap and rolled a fixed build, resolving the steady heap growth.",
+        "days_ago": 13,
+        "is_anchor": false
+      },
+      {
+        "incident_id": "db842d04-af1d-43ad-aa7e-56925b73d560",
+        "service": "webhook-relay",
+        "title": "TLS certificate expired on webhook-relay",
+        "resolution_text": "Renewed the TLS certificate and added a 30-day-before-expiry alert so this class of incident pages the on-call before it becomes an outage.",
+        "days_ago": 10,
+        "is_anchor": false
+      }
+    ]
+  },
+  "b2_vector_index": {
+    "query_text": "checkout-api database connection pool exhausted again: max_connections limit of 100 reached, requests timing out, latency spiking. p99 latency up 8x in the last 10 minutes.",
+    "explain_plan": "distribution: local\n\n\u2022 top-k\n\u2502 estimated row count: 5\n\u2502 order: +column13\n\u2502 k: 5\n\u2502\n\u2514\u2500\u2500 \u2022 render\n    \u2502\n    \u2514\u2500\u2500 \u2022 lookup join\n        \u2502 table: memories@memories_pkey\n        \u2502 equality: (id) = (id)\n        \u2502 equality cols are key\n        \u2502\n        \u2514\u2500\u2500 \u2022 vector search\n              table: memories@memories_embedding_cos_idx\n              target count: 5",
+    "uses_vector_index": true,
+    "is_full_scan": false
+  },
+  "b3_new_incident": {
+    "incident_id": "bc2e4a1f-cc28-4c06-8497-0bbb94120810",
+    "run_id": "b7875bd9-ea4d-41ce-9d28-34a28e2f500f",
+    "state": "open"
+  },
+  "b4_recall": {
+    "run_id": "b7875bd9-ea4d-41ce-9d28-34a28e2f500f",
+    "recall_latency_ms": 2.685,
+    "top_match_id": "a6e6f08a-0f84-491c-a231-e9d043e869b6",
+    "top_match_similarity": 0.968325,
+    "diagnosis_text": "This matches a prior incident (similarity 0.97): Database connection pool exhausted on checkout-api: max_connections limit of 100 reached, requests timing out, latency spiking. p99 latency up 8x in the last 10 minutes.",
+    "diagnosis_cited_memory_ids": [
+      "a6e6f08a-0f84-491c-a231-e9d043e869b6"
+    ],
+    "linkage_sql": "SELECT m.source_incident_id, i.state FROM dejaview.memories AS m JOIN dejaview.incidents AS i ON i.id = m.source_incident_id WHERE m.id = %s",
+    "linkage_source_incident_id": "56263d4a-52ec-4eff-b799-089f3d3bd597",
+    "linkage_source_incident_state": "resolved",
+    "citation_is_resolved_precedent": true
+  },
+  "b5_remediation": {
+    "proposed_remediation_text": "Apply the same fix as before: Raised max_connections from 100 to 400 on the checkout-api connection pool and added a circuit breaker with exponential backoff on the connection-acquire path so exhaustion fails fast instead of cascading. Root cause was a slow downstream query holding connections open under load.",
+    "historical_resolution_text": "Raised max_connections from 100 to 400 on the checkout-api connection pool and added a circuit breaker with exponential backoff on the connection-acquire path so exhaustion fails fast instead of cascading. Root cause was a slow downstream query holding connections open under load.",
+    "quotes_historical_fix": true
+  },
+  "b6_baseline": {
+    "comparison": {
+      "incident_description": "checkout-api database connection pool exhausted again: max_connections limit of 100 reached, requests timing out, latency spiking. p99 latency up 8x in the last 10 minutes.",
+      "similarity_threshold": 0.75,
+      "memory_arm": {
+        "arm": "memory",
+        "incident_id": "943cca90-d994-405b-9a86-84a538b8d578",
+        "run_id": "642c7df0-db97-45ee-b3cc-2dd248c64521",
+        "steps_taken": 4,
+        "search_memory_called": true,
+        "cited_prior_incident": true,
+        "top_similarity": 0.968325,
+        "cited_memory_ids": [
+          "a6e6f08a-0f84-491c-a231-e9d043e869b6"
+        ],
+        "diagnosis_text": "Matches a prior incident (similarity 0.97): Database connection pool exhausted on checkout-api: max_connections limit of 100 reached, requests timing out, latency spiking. p99 latency up 8x in the last 10 minutes.",
+        "remediation_text": "Apply the same fix as before: Raised max_connections from 100 to 400 on the checkout-api connection pool and added a circuit breaker with exponential backoff on the connection-acquire path so exhaustion fails fast instead of cascading. Root cause was a slow downstream query holding connections open under load.",
+        "final_incident_state": "awaiting_human",
+        "input_tokens_total": 400,
+        "output_tokens_total": 200
+      },
+      "no_memory_arm": {
+        "arm": "no_memory",
+        "incident_id": "9a3abe2e-f5af-47c3-9f07-9f1c56a23b93",
+        "run_id": "16e1a9bc-f01b-454b-bd71-e36a7ed52b07",
+        "steps_taken": 3,
+        "search_memory_called": false,
+        "cited_prior_incident": false,
+        "top_similarity": null,
+        "cited_memory_ids": [],
+        "diagnosis_text": "No historical precedent consulted \u2014 memory recall is disabled for this comparison arm. Reasoning from the incident report alone: checkout-api database connection pool exhausted again: max_connections limit of 100 reached, requests timing out, latency spiking. p99 latency up 8x in the last 10 minutes.",
+        "remediation_text": "No prior fix on record to reuse (no memory available). Generic triage playbook: check recent deploys/config changes to checkout-api, inspect logs and metrics for the reported symptom, and escalate to the service owner for a first-principles fix.",
+        "final_incident_state": "awaiting_human",
+        "input_tokens_total": 300,
+        "output_tokens_total": 150
+      }
+    },
+    "formatted_table": "==============================================================================\nDejaView \u2014 Memory vs No-Memory Baseline Comparison (PLAN.md \u00a712)\n==============================================================================\nIncident under triage: checkout-api database connection pool exhausted again: max_connections limit of 100 reached, request\nSimilarity threshold:  0.75\n\n                        memory                no_memory             \n------------------------------------------------------------------------------\ncited prior incident    yes                   no                    \ntop similarity          0.9683                n/a                   \nsearch_memory called    yes                   no                    \nsteps taken             4                     3                     \nfinal incident state    awaiting_human        awaiting_human        \ntokens (in/out)         400/200               300/150               \n------------------------------------------------------------------------------\n\nmemory arm diagnosis:\n  Matches a prior incident (similarity 0.97): Database connection pool exhausted on checkout-api: max_connections limit of 100 reached, requests timing out, latency spiking. p99 latency up 8x in the last 10 minutes.\n\nmemory arm remediation:\n  Apply the same fix as before: Raised max_connections from 100 to 400 on the checkout-api connection pool and added a circuit breaker with exponential backoff on the connection-acquire path so exhaustion fails fast instead of cascading. Root cause was a slow downstream query holding connections open under load.\n\nno_memory arm diagnosis:\n  No historical precedent consulted \u2014 memory recall is disabled for this comparison arm. Reasoning from the incident report alone: checkout-api database connection pool exhausted again: max_connections limit of 100 reached, requests timing out, latency spiking. p99 latency up 8x in the last 10 minutes.\n\nno_memory arm remediation:\n  No prior fix on record to reuse (no memory available). Generic triage playbook: check recent deploys/config changes to checkout-api, inspect logs and metrics for the reported symptom, and escalate to the service owner for a first-principles fix.\n==============================================================================\nRESULT: memory arm cites a prior incident with similarity >= threshold and its\n        remediation references the historical fix; no-memory arm cites none.\n==============================================================================",
+    "memory_arm_cited_precedent": true,
+    "no_memory_arm_cited_nothing": true
+  },
+  "b7_resumability": {
+    "incident_id": "5079d5c4-a56c-4492-b134-29af87cf1d90",
+    "run_id": "7ca90ff6-a1eb-41b2-b83d-f4618f4fbded",
+    "crashed_as_expected": true,
+    "crash_after_step": 2,
+    "steps_before_crash": [
+      0,
+      1
+    ],
+    "llm_calls_before_crash": 3,
+    "steps_after_resume": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "llm_calls_total": 5,
+    "diagnosis_event_count": 1,
+    "remediation_event_count": 1,
+    "resumed_successfully": true,
+    "final_incident_state": "awaiting_human",
+    "no_duplicate_side_effects": true,
+    "method_note": "In-process simulated crash (a scripted exception raised mid-converse(), never caught by agent/loop.py's own error handling by design) plus a SQL lease-expiry fast-forward \u2014 the exact mechanics tests/integration/test_resumability.py already gates on, not an OS-level kill -9 of a separate process. The resumed invocation uses a FRESH holder id and reads state from CockroachDB alone (agent_run_steps), the same property a real killed Lambda container relies on when a new one picks up the lease."
+  },
+  "b8_loop_closes": {
+    "incident_id": "bc2e4a1f-cc28-4c06-8497-0bbb94120810",
+    "resolution_text": "Confirmed the agent's suggested fix: raised max_connections on checkout-api and verified the circuit breaker now trips before the pool exhausts again. Closing as resolved.",
+    "new_memory_id": "5d084087-c71a-4959-a7c8-503d93ed7e4f",
+    "memory_linked": true,
+    "newly_recallable": true,
+    "recall_similarity": 1.0
+  },
+  "errors": []
+}

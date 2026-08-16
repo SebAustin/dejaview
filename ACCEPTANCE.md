@@ -14,7 +14,7 @@ by the orchestrator (not just taken on a subagent's word) as of this writing.
 | Security audit (STRIDE) | 0 Critical, 0 open High in code; 1 High deploy-gated (F2, [SECURITY.md](SECURITY.md)) |
 | Robustness review (2nd pass) | 1 Critical + 4 High + 4 Medium + 1 Low — **all found and fixed** ([SECURITY.md §8](SECURITY.md)) |
 | CockroachDB expert review | 6 findings (0 Critical/High), 3 applied ([docs/COCKROACHDB_REVIEW.md](docs/COCKROACHDB_REVIEW.md)) |
-| Deployment | **Prepared, not executed** — gated on user go-ahead + pending cloud access |
+| Deployment | **Dashboard live** at https://dyiwxvgdxjec3.cloudfront.net (demo mode, S3+CloudFront). Full stack prepared and validated, not deployed — pending cluster + Bedrock access |
 | Docs | Complete (README, ARCHITECTURE, ADRs, DEVPOST, VIDEO_SCRIPT, runbook, API reference, SECURITY) |
 
 At commit `fffc862`: **26** on `main`, **47** on the `enhance/review-pass` branch, **73**
@@ -30,16 +30,16 @@ moves. No remote configured yet (local-only repo).
 | SC-1 | Resolve A → fire similar B → agent cites A ≥ threshold | ✅ **PASS** | `tests/e2e/test_demo_scenario.py`, real stack. Live-reproduced twice by the orchestrator via `make demo-local` against a real local cluster: 96.83%/97% similarity, distinct runs, both against real recall (not hardcoded). |
 | SC-2 | Vector index used, not full scan | ✅ **PASS** | `tests/integration/test_vector_index.py` asserts `vector search` plan node. Independently re-verified live by both the orchestrator and the CockroachDB Agent Skills review. |
 | SC-3 | **All 4** targeted CockroachDB tools evidenced | ❌ **NOT MET (2 of 4)** | Met: Distributed Vector Indexing (production path, `EXPLAIN`-verified) and the Agent Skills Repo (`docs/COCKROACHDB_REVIEW.md`, substantive, live-verified). Not met: `ccloud` CLI (user login never completed) and the Managed MCP Server (never configured). Honestly reported the same way in README/DEVPOST — not padded. **Note:** the hackathon's own eligibility floor is ≥2 tools, which this clears; SC-3 as written in REQUIREMENTS.md set a stricter internal bar of 4, and that bar is not met. |
-| SC-4 | Deployed URL live | ❌ **NOT MET** | Deployment prepared (`infra/template.yaml` validated, `sam build` succeeds) but not executed — gated on user go-ahead and pending CockroachDB Cloud + Bedrock Anthropic access. See "Deferred" below. |
+| SC-4 | Deployed URL live | ⚠️ **PARTIALLY MET** | **Live: https://dyiwxvgdxjec3.cloudfront.net** — the dashboard deployed to S3+CloudFront (stack `dejaview-web`, `infra/web-only.yaml`), verified by the orchestrator: root 200, SPA deep link 200, HSTS/CSP/X-Frame/nosniff/Referrer-Policy present, app renders and the demo story plays. It runs in **demo mode** (in-memory fixtures, visible DEMO badge) — honestly labelled, not fixture data passed off as live. The **full stack** (Lambda + API + a real CockroachDB Cloud cluster) is validated (`sam validate`, `sam build`) but NOT deployed: it needs the cluster connection string and Bedrock Anthropic model access, both still pending. |
 | SC-5 | Lint + tests + coverage gate | ✅ **PASS** | `make ci`: 348 tests, 89.60% coverage (gate 80%), ruff clean, pip-audit clean. Re-run independently by the orchestrator, not just reported. |
 | SC-6 | Resumability demonstrated | ✅ **PASS** | `tests/integration/test_resumability.py` (mid-run crash, zero duplicate side-effects) + `test_persist_step.py`'s new lease-fencing test (stale holder rejected after reclaim). Both re-verified passing after the fencing fix. |
 | SC-7 | CI green on `main` | ❌ **NOT MET** (unobservable) | No git remote exists, so no GitHub Actions run can be inspected — that alone makes this unmeetable here. **All 7 jobs have been re-executed locally and are green**: `lint`, `unit`, `integration`, `security`, `web`, `e2e`, `secrets`, plus `actionlint` clean on the workflow itself. The `secrets` job was genuinely **red** for part of this pass — a false positive (`holder_prefix=f` in a test file, no exposure) that an earlier revision of this row and of SECURITY.md had both claimed "verified green" without ever running gitleaks. It is now fixed and verified by execution at the pinned version: **47 commits scanned, no leaks, exit 0** (and exit 0 over full history too). |
 | SC-8 | License at repo root | ✅ **PASS** | `LICENSE`, MIT, visible at root. |
 | SC-9 | README documents tool/service usage | ✅ **PASS** | README.md's checklist tables, corrected to reflect 2-of-4 CockroachDB tools and the current (fixed) security-finding statuses. |
 
-**6 of 9 fully met. Not met: SC-3 (2 of 4 CockroachDB tools — clears the hackathon's ≥2
-eligibility floor but misses this project's stricter internal bar) and SC-4 (deployment,
-user-gated). SC-7 is unobservable without a git remote (all 7 jobs verified locally green).**
+**6 of 9 fully met, 1 partially met (SC-4 — dashboard live, full stack not). Not met: SC-3 (2 of 4 CockroachDB tools — clears the hackathon's ≥2
+eligibility floor but misses this project's stricter internal bar).
+SC-7 is unobservable without a git remote (all 7 jobs verified locally green).**
 
 ## What's built and verified (local-first, cloud-deployable)
 
